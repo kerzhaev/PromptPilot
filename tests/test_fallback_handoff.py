@@ -103,6 +103,16 @@ def invoke(argv):
 
 
 class ReadOnlyGitHub:
+    def graphql_page(self, owner, name, number, cursor):
+        # Legacy OFF admission now checks that the selected PR has no trusted
+        # v1 history before handing it to a full skill. This peer has none.
+        assert (owner, name, number, cursor) == ('ivanarama', 'onebase', 42, None)
+        return {'data': {'repository': {'pullRequest': {
+            'headRefOid': HEAD, 'baseRefOid': 'c'*40, 'baseRefName': 'main', 'state': 'OPEN', 'isDraft': False,
+            'labels': {'nodes': [], 'pageInfo': {'hasNextPage': False}},
+            'timelineItems': {'edges': [], 'pageInfo': {'hasNextPage': False}},
+        }}}}
+
     def json(self, *args, **kwargs):
         assert args == ("api", "user"), f"unexpected GitHub operation: {args}"
         assert not kwargs, "no GitHub write input is permitted"
@@ -124,7 +134,23 @@ def test_cli_dispatch_handoff_runs_exactly_election_and_fresh_gate(config, monke
 
     monkeypatch.setattr(pp, "load_config", lambda _: dict(config))
     monkeypatch.setattr(pp, "run_health", run_health)
-    monkeypatch.setattr(pp, "GitHub", ReadOnlyGitHub)
+    class ReviewHistoryGitHub(ReadOnlyGitHub):
+        def graphql_page(self, owner, name, number, cursor):
+            result = super().graphql_page(owner, name, number, cursor)
+            if target_stage == "review":
+                # Ordinary third-round fallback still applies, but the reader
+                # now first proves whether a real later explicit request exists.
+                from tests.test_explicit_full_current_review import history
+                value = history()
+                value["edges"].pop()  # No new owner request: keep ordinary fallback.
+                for item in value["edges"]:
+                    node = item["node"]
+                    if node.get("author"):
+                        node["author"]["login"] = "ivanarama"
+                result["data"]["repository"]["pullRequest"]["timelineItems"]["edges"] = value["edges"]
+            return result
+
+    monkeypatch.setattr(pp, "GitHub", ReviewHistoryGitHub)
     cleanup_reads = []
     monkeypatch.setattr(pp, "pending_merge_intents", lambda *_: cleanup_reads.append(True) or [])
     monkeypatch.setattr(pp, "list_ship", lambda *_: pytest.fail("owner election must not rescan ship"))
@@ -438,9 +464,10 @@ def test_next_review_forces_targeted_full_skill_for_pre_review(config, monkeypat
     source = health(handoff.PRE_REVIEW_VALIDATION_STAGE)
     monkeypatch.setattr(pp, "run_health", lambda *_, **__: source)
     monkeypatch.setattr(
-        pp, "stable_timeline",
+        pp, "content_review_target_gate",
         lambda *_: pytest.fail("pre-review validation must not enter fast audit"),
     )
+    monkeypatch.setattr(pp, 'stable_timeline', lambda *_: {'edges': []})
 
     result = pp.next_review(object(), config)
 
@@ -450,15 +477,17 @@ def test_next_review_forces_targeted_full_skill_for_pre_review(config, monkeypat
 
 
 def test_next_review_pre_review_fails_closed_without_target_protocol(monkeypatch):
+    monkeypatch.setattr(pp, 'stable_timeline', lambda *_: {'edges': []})
     source = health(handoff.PRE_REVIEW_VALIDATION_STAGE)
     monkeypatch.setattr(pp, "run_health", lambda *_, **__: source)
     with pytest.raises(pp.PipelineError, match="exact-target"):
-        pp.next_review(object(), {})
+        pp.next_review(object(), {'repository':'ivanarama/onebase','trusted_account':'ivanarama'})
 
 
 def test_legacy_config_does_not_silently_opt_in(monkeypatch):
+    monkeypatch.setattr(pp, 'stable_timeline', lambda *_: {'edges': []})
     monkeypatch.setattr(pp, "run_health", lambda *_, **__: health())
-    assert pp.next_review(object(), {}) == {
+    assert pp.next_review(object(), {'repository':'ivanarama/onebase','trusted_account':'ivanarama'}) == {
         "action": "fallback", "reason": "integration/base-sync state requires the full skill",
     }
 

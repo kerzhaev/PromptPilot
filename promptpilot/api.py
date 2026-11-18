@@ -54,6 +54,7 @@ from .models import (
     WorkflowGateRecovery,
     WorkflowHistoryImport,
     WorkflowHumanInput,
+    WorkflowElicitationAnswer,
     WorkflowReviewDecision,
     WorkflowRoundInDB,
     WorkflowRunInDB,
@@ -69,9 +70,10 @@ from .models import (
 )
 from .version import check_for_update
 from .workorder_api import router as workorder_router
+from .pipeline_scope_delivery import router as scope_delivery_router
 
 
-def _sample_pipeline_profiles():
+def _sample_pipeline_profiles(deadlines=None):
     """Run the complete snapshot read outside the HTTP event loop.
 
     ``asyncio.to_thread`` only moves evaluation of its callable and arguments.
@@ -79,17 +81,23 @@ def _sample_pipeline_profiles():
     the event-loop thread first, so slow storage could freeze every API route
     before the sampler even reached its worker thread.
     """
-    return pipeline_insights.sample_active_profiles(db.list_series())
+    series = db.list_series()
+    if deadlines is None:
+        return pipeline_insights.sample_active_profiles(series)
+    from .pipeline_sampling import sample_scheduled_profiles
+    return sample_scheduled_profiles(series, PIPELINE_SNAPSHOT_INTERVAL, deadlines)
 
 
 async def _pipeline_sampler():
     """Collect profile-scoped queue history without invoking an LLM."""
+    deadlines = {}
     while True:
-        await asyncio.sleep(PIPELINE_SNAPSHOT_INTERVAL)
         try:
-            await asyncio.to_thread(_sample_pipeline_profiles)
+            delay = await asyncio.to_thread(_sample_pipeline_profiles, deadlines)
         except Exception as exc:
             print(f"pipeline sampler: {exc}", file=sys.stderr)
+            delay = PIPELINE_SNAPSHOT_INTERVAL
+        await asyncio.sleep(delay)
 
 
 @asynccontextmanager
@@ -112,6 +120,7 @@ async def _lifespan(application: FastAPI):
 app = FastAPI(title="PromptPilot", version="0.1.0", lifespan=_lifespan)
 
 app.include_router(workorder_router)
+app.include_router(scope_delivery_router)
 
 
 _SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -523,6 +532,56 @@ def api_series_action(series_id: int, body: SeriesAction):
         ) from exc
 
 
+class ItemHoldResolutionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    expected_head: str = Field(pattern=r"^[0-9a-f]{40}$", strict=True)
+    expected_task_id: int = Field(gt=0, le=2**63 - 1, strict=True)
+    expected_raw_holds_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    request_nonce: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", strict=True)
+
+
+def _item_hold_api(call, *args, **kwargs):
+    try:
+        return call(*args, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(404, "Series not found") from exc
+    except db.ItemHoldResolutionConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        busy = (type(code) is int and code & 0xff in {5, 6}) or (
+            code is None and str(exc).lower().startswith((
+                "database is locked", "database table is locked", "database schema is locked")))
+        if not busy:
+            raise
+        raise HTTPException(
+            503, "Hold metadata is busy. Reconcile the request nonce receipt before retrying.",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+
+@app.get("/api/schedule/{series_id}/holds")
+def api_pipeline_item_holds(series_id: int):
+    return _item_hold_api(db.list_pipeline_item_holds, series_id)
+
+
+@app.get("/api/schedule/{series_id}/hold-resolutions/{request_nonce}")
+def api_pipeline_item_hold_resolution(series_id: int, request_nonce: str):
+    receipt = _item_hold_api(db.get_pipeline_item_hold_resolution, series_id, request_nonce)
+    if receipt is None:
+        raise HTTPException(404, "No committed resolution for this nonce")
+    return receipt
+
+
+@app.post("/api/schedule/{series_id}/holds/{number}/resolve")
+def api_resolve_pipeline_item_hold(series_id: int, number: int,
+                                   body: ItemHoldResolutionRequest):
+    return _item_hold_api(db.resolve_pipeline_item_hold, series_id, number,
+                          **body.model_dump())
+
 @app.get("/api/pipeline-insights/profiles")
 def api_pipeline_profiles():
     return pipeline_insights.list_profiles()
@@ -754,7 +813,13 @@ def api_validate_workflow_setup(request: WorkflowSetupValidationRequest):
             "gate", "warning", "Gate-команды не заданы: функциональная готовность не проверяется",
         ))
     for index, command in enumerate(request.gate_commands, start=1):
-        status, detail = _validate_gate_syntax(command)
+        if isinstance(command,str):
+            status, detail = _validate_gate_syntax(command)
+        else:
+            from .declared_gates import prepare
+            prepared = prepare([command.model_dump(mode="json")],request.repository_path)
+            status = "error" if prepared["validation_errors"] else "ok"
+            detail = "; ".join(prepared["validation_errors"])
         if status == "warning":
             # A gate the operator did specify, whose syntax we could not check.
             unverified.append(f"gate#{index}")
@@ -1182,6 +1247,18 @@ def api_workflow_external_request(workflow_id: str, request: WorkflowExternalReq
 def api_workflow_external_result(workflow_id: str, submission: WorkflowExternalResult):
     submitted = _workflow_action(workflows.submit_external_result, workflow_id, submission)
     return workflows.advance_workflow(submitted.id)
+
+
+@app.get("/api/workflows/{workflow_id}/elicitation")
+def api_workflow_elicitation(workflow_id: str):
+    from . import workflow_elicitation
+    return _workflow_action(workflow_elicitation.get, workflow_id)
+
+
+@app.post("/api/workflows/{workflow_id}/elicitation/answer", response_model=WorkflowInDB)
+def api_workflow_elicitation_answer(workflow_id: str, action: WorkflowElicitationAnswer):
+    from . import workflow_elicitation
+    return _workflow_action(workflow_elicitation.answer, workflow_id, action)
 
 
 @app.post(

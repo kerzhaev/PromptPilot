@@ -21,6 +21,7 @@ from .config import (BASE_DELAY, CONCURRENCY, DEFAULT_CLI, MAX_DELAY, MIN_FREE_M
                      VERDICT_REPAIR_TIMEOUT, VERDICT_REQUIRED, RightsUnsupported,
                      build_cmd, get_provider_env, load_providers, rights_args)
 from .process_tree import OwnedProcess, ProcessTreeError
+from .task_identity import apply_task_markers
 
 # Our quota is spent — the wait is measured in hours and nothing else will get
 # through either.
@@ -230,7 +231,8 @@ def effective_prompt(task) -> str:
     already set, usually because the run was going the wrong way, so it has to
     outrank everything above it.
     """
-    prompt = task.prompt
+    from .result_files import prompt_instruction
+    prompt = task.prompt + prompt_instruction(task)
     note = (getattr(task, "note", None) or "").strip()
     if note:
         prompt += ("\n\n<приписка>\n"
@@ -1019,11 +1021,13 @@ def _forget_provider_tree(task_id: int, tree: OwnedProcess) -> None:
 
 def _close_registered_provider_tree(task_id: int) -> bool:
     """Stop a child before any caller can release its exact target lease."""
+    from .review_routing_control import close_controls
+    control_error=close_controls(task_id)
     key = _provider_tree_key(task_id)
     with _active_provider_trees_lock:
         tree = _active_provider_trees.get(key)
     if tree is None:
-        return True
+        return not control_error
     try:
         _stop_owned_process(tree)
     except Exception as exc:
@@ -1033,7 +1037,7 @@ def _close_registered_provider_tree(task_id: int) -> bool:
         )
         return False
     _forget_provider_tree(task_id, tree)
-    return True
+    return not control_error
 
 
 SPAWN_RETRY_DELAY_S = 20.0
@@ -1176,11 +1180,14 @@ def _maybe_recur(task, failed: bool = False):
     if not next_dt:
         return
     from .models import TaskCreate
-    # The prompt as stored, never the one this run was handed: a one-off note
-    # must not be baked into every future occurrence.
-    stored = db.get_task(task.id)
+    # The current series template owns future instructions. A running
+    # occurrence keeps its original prompt for audit, while later occurrences
+    # must retain edits made to the template during that run. Legacy tasks
+    # without a series still use stored text rather than a one-off run note.
+    stored = db.get_task(task.id) if not series else None
     db.create_series_occurrence_if_idle(TaskCreate(
-        prompt=(stored.prompt if stored else task.prompt),
+        prompt=(series["prompt"] if series else
+                stored.prompt if stored else task.prompt),
         working_dir=task.working_dir,
         provider=series["provider"] if series else task.provider,
         priority=series["priority"] if series else task.priority,
@@ -1625,6 +1632,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             route = pipeline_insights.execution_route(
                 task, agent_prompt, getattr(task, "working_dir", None),
                 retain_budget=True)
+        except ProviderOwnershipError:
+            raise
         except Exception as exc:
             route = {
                 "action": "defer", "mode": "skill", "defer_for": "5m",
@@ -1692,11 +1701,17 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             )
             print(f"  -> Pipeline preflight completed without agent: {reason}")
             return
+        if route.get('technical_fix') is not None:
+            if workorder_check is not None:
+                raise RuntimeError('technical FIX cannot substitute a workorder execution factory')
+            from .review_routing_worker import execute as execute_technical_fix
+            return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
         raw_replicas = route.get("pipeline_replicas")
-        if type(raw_replicas) is int and 2 <= raw_replicas <= 16:
+        minimum_replicas = 1 if route.get("review_routing_protocol") == "review-routing-v1" else 2
+        if type(raw_replicas) is int and minimum_replicas <= raw_replicas <= 16:
             pipeline_replicas = str(raw_replicas)
         raw_data_dir = route.get("pipeline_data_dir")
         if (pipeline_replicas is not None and isinstance(raw_data_dir, str)
@@ -1893,7 +1908,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     env.pop("PP_TASK_STARTED_AT", None)
     env.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     env.pop("PP_PIPELINE_TARGET_TOKEN", None)
-    env["PP_TASK_ID"] = str(task.id)
+    apply_task_markers(env, task)
     if pipeline_replicas is not None:
         env["PP_PIPELINE_REPLICAS"] = pipeline_replicas
         env["PP_TASK_STARTED_AT"] = pipeline_task_started_at
@@ -1911,7 +1926,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         # The marker rides the local ssh process too, so a live remote run is
         # found by live_task_ids() and recover_running() won't relaunch it into
         # a second concurrent run in the same remote directory.
-        env["PP_TASK_ID"] = str(task.id)
+        apply_task_markers(env, task)
     else:
         # On Windows, .cmd/.bat wrappers (e.g. npm-installed CLIs like qwen) are
         # invisible to subprocess without shell=True.  shutil.which() resolves the
