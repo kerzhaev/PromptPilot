@@ -125,11 +125,11 @@ Write-Host "  Cascade PID $($cascade.Id)   logs\cascade-review.log" -ForegroundC
 if (Test-PromptPilotCommandLine 'verdict-repair-watcher\.py') {
     Write-Host "  Verdict watcher already running" -ForegroundColor DarkGray
 } else {
-    $watcher = Start-Process $addonPython.replace('python.exe','pythonw.exe') -ArgumentList @('-X', 'utf8', "$PSScriptRooterdict-repair-watcher.py") `
-        -WorkingDirectory $PSScriptRoot -RedirectStandardOutput "$logDirerdict-repair-watcher.stdout.log" `
-        -RedirectStandardError "$logDirerdict-repair-watcher.stderr.log" -WindowStyle Hidden -PassThru
+    $watcher = Start-Process $addonPython.replace('python.exe','pythonw.exe') -ArgumentList @('-X', 'utf8', "$PSScriptRoot\verdict-repair-watcher.py") `
+        -WorkingDirectory $PSScriptRoot -RedirectStandardOutput "$logDir\verdict-repair-watcher.stdout.log" `
+        -RedirectStandardError "$logDir\verdict-repair-watcher.stderr.log" -WindowStyle Hidden -PassThru
     $pids.verdict_watcher = $watcher.Id
-    Write-Host "  Verdict watcher PID $($watcher.Id)   logserdict-repair-watcher.stdout.log" -ForegroundColor Green
+    Write-Host "  Verdict watcher PID $($watcher.Id)   logs\verdict-repair-watcher.stdout.log" -ForegroundColor Green
 }
 
 # Flows runner: only when there are flows to run.
