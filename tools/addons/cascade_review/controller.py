@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from promptpilot import db, workflows
 from promptpilot.models import (
@@ -46,6 +46,15 @@ DEFAULT_POLL_SECONDS = 15
 _PP_DATA_DIR = Path(os.environ.get("PP_DATA_DIR", str(Path.home() / ".promptpilot")))
 DEFAULT_LOG_PATH = _PP_DATA_DIR / "cascade-review.log"
 DEFAULT_STATE_PATH = _PP_DATA_DIR / "cascade-review-state.json"
+
+# Хронический sync-сбой (инцидент 26–28.11: sync_all_tasks по замороженной
+# чужой миссии падал WorkflowConflictError КАЖДЫЙ тик — 7400+ тиков ≈ 51 ч,
+# сервер при этом грёл ~58% ядра, обрабатывая заведомо падающие sync'и).
+# После двух неудач подряд миссия уходит в кулдаун с удвоением
+# (10 мин → … → 1 ч); в кулдауне тик пропускает её целиком, после
+# истечения — одна пробная попытка. Здоровые миссии это не затрагивает.
+SYNC_FAIL_BACKOFF_BASE_S = 600
+SYNC_FAIL_BACKOFF_MAX_S = 3600
 
 # A review-chain slot may use an explicit budget, or the additive controller
 # can derive a conservative budget from the severity of the open findings.
@@ -183,6 +192,8 @@ class CascadeController:
         self.log_path = Path(log_path)
         self.state = load_state(self.state_path)
         self._external_logger = logger
+        self._sync_fail_streak: dict[str, int] = {}
+        self._sync_skip_until: dict[str, float] = {}
 
     def log(self, message: str) -> None:
         line = f"{_now_iso()} {message}"
@@ -306,6 +317,33 @@ class CascadeController:
             if item.role is WorkflowRole.REVIEWER and item.status.value == "completed"
         ]
         return max(runs, key=lambda item: item.attempt_no) if runs else None
+
+    REVIEW_HOLD_EVENTS: ClassVar[frozenset[str]] = frozenset({
+        "cascade.invalid_review_output",
+        "cascade.human_required",
+    })
+    # События, означающие, что по ревью-рану решение УЖЕ записано
+    # (вердикт применён, ступень пройдена/пропущена, блокер/исчерпание).
+    REVIEW_DECISION_EVENTS: ClassVar[frozenset[str]] = frozenset({
+        "cascade.slot_passed",
+        "cascade.slot_skipped",
+        "cascade.revision_requested",
+        "cascade.open_blocker",
+        "cascade.exhausted",
+        "cascade.reviewer_failed",
+        "cascade.reviewer_failed_advisory",
+        "cascade.stale_blocker_cleared",
+    })
+
+    @staticmethod
+    def _last_cascade_event_for_run(events, run_id: str):
+        """Последнее каскад-событие, привязанное к рану (или None)."""
+        for event in reversed(events):
+            if not event.event_type.startswith("cascade."):
+                continue
+            if event.run_id == run_id or (event.payload or {}).get("run_id") == run_id:
+                return event
+        return None
 
     @staticmethod
     def _superseded_by_executor(workflow: WorkflowInDB, reviewer_run) -> bool:
@@ -1270,7 +1308,8 @@ class CascadeController:
                 payload["run_id"] = run_id
             if metadata:
                 payload.update(metadata)
-            if state in {WorkflowStatus.REVISION_REQUIRED, WorkflowStatus.REVIEWING}:
+            if state in {WorkflowStatus.REVISION_REQUIRED, WorkflowStatus.REVIEWING,
+                         WorkflowStatus.QUEUED}:
                 row = workflows._transition(
                     conn, row, WorkflowStatus.AWAITING_HUMAN,
                     event_type, payload, round_id=round_row["id"],
@@ -1286,8 +1325,11 @@ class CascadeController:
                     run_id=run_id,
                     event_type="cascade.review_processed",
                     idempotency_key=(
+                        # Каскад-H: ключ с версией состояния — повторный hold
+                        # того же рана (восстановление стойки после резюма)
+                        # больше не ловит конфликт идемпотентности.
                         f"cascade.review_processed:{workflow.id}:"
-                        f"{round_row['id']}:{run_id}"
+                        f"{round_row['id']}:{run_id}:v{row['state_version']}"
                     ),
                     payload={
                         "run_id": run_id,
@@ -1978,6 +2020,46 @@ class CascadeController:
         )
         return completed
 
+    def _revive_decision_hold(
+        self,
+        workflow: WorkflowInDB,
+        state: dict[str, Any],
+        steps: list[dict[str, Any]],
+    ) -> WorkflowInDB | None:
+        """Каскад-H: QUEUED + незаписанная стойка решения по завершённому
+        ревью — вернуть миссию в awaiting_human, чтобы решение (record_review)
+        осталось достижимым. None = ничего делать не нужно."""
+        if workflow.status is not WorkflowStatus.QUEUED:
+            return None
+        done = self._completed_reviewer(workflow)
+        if not done:
+            return None
+        events = self._events(workflow.id)
+        run_id = str(done.id)
+        if not self._event_for_run(events, None, run_id):
+            # Ран ещё не обрабатывался каскадом — это нормальный конвейер.
+            return None
+        if any(self._event_for_run(events, t, run_id)
+               for t in self.REVIEW_DECISION_EVENTS):
+            # Решение по ревью уже записано — вмешиваться нельзя.
+            return None
+        hold = self._last_cascade_event_for_run(
+            [e for e in events if e.event_type in self.REVIEW_HOLD_EVENTS],
+            run_id,
+        )
+        index = int(state["slot"])
+        slot = steps[index] if index < len(steps) else steps[-1]
+        return self._hold_for_human(
+            workflow,
+            slot=slot,
+            event_type=(hold.event_type if hold is not None
+                        else "cascade.invalid_review_output"),
+            reason=str((hold.payload or {}).get("reason")
+                       if hold is not None else None)
+            or "Ревьюер не вернул валидные AUDIT_FINDINGS_JSON/AUDIT_VERDICT.",
+            run_id=run_id,
+        )
+
     def _process_completed_review(
         self,
         workflow: WorkflowInDB,
@@ -2246,6 +2328,8 @@ class CascadeController:
             WorkflowStatus.CANCELLED,
         }:
             return workflow
+        if time.monotonic() < self._sync_skip_until.get(workflow.id, 0.0):
+            return workflow
 
         automation = workflow.config.get("automation") or {}
         if (
@@ -2265,8 +2349,23 @@ class CascadeController:
         # which slot owns the next action.
         try:
             workflows.sync_all_tasks(workflow.id)
+            self._sync_fail_streak.pop(workflow.id, None)
         except Exception as exc:  # noqa: BLE001
-            self.log(f"{workflow.slug}: sync перед каскадом: {type(exc).__name__}: {exc}")
+            streak = self._sync_fail_streak.get(workflow.id, 0) + 1
+            self._sync_fail_streak[workflow.id] = streak
+            if streak >= 2:
+                cooldown = min(
+                    SYNC_FAIL_BACKOFF_BASE_S * 2 ** (streak - 2),
+                    SYNC_FAIL_BACKOFF_MAX_S,
+                )
+                self._sync_skip_until[workflow.id] = time.monotonic() + cooldown
+                self.log(
+                    f"{workflow.slug}: sync перед каскадом падает {streak} раз подряд "
+                    f"({type(exc).__name__}) — пауза {cooldown // 60} мин, "
+                    f"затем одна пробная попытка: {exc}"
+                )
+            else:
+                self.log(f"{workflow.slug}: sync перед каскадом: {type(exc).__name__}: {exc}")
         workflow = db.get_workflow(workflow.id) or workflow
         state = self._workflow_state(workflow, steps)
         # долг-ревью: порог medium превышен и окно исполнителя позволяет —
@@ -2279,6 +2378,16 @@ class CascadeController:
 
             self.log(f"{workflow.slug}: debt-sweep: " + ''.join(
                 _tb.format_exception(type(exc), exc, exc.__traceback__))[-400:].replace(chr(10), ' | '))
+        # Каскад-H (продолжение): для QUEUED каскад по умолчанию ничего не
+        # делает (диспатчит executor сервер), но если висит незаписанная
+        # стойка решения по завершённому ревью — восстановим её, иначе
+        # record_review недостижим и раунд стоит вечно (инцидент 29.11.2026).
+        if workflow.status is WorkflowStatus.QUEUED:
+            revived = self._revive_decision_hold(workflow, state, steps)
+            if revived is not None:
+                save_state(self.state, self.state_path)
+                return revived
+
         index = int(state["slot"])
         if index >= len(steps):
             return workflow
@@ -2387,11 +2496,17 @@ class CascadeController:
             reviewer_decision = workflows.parse_reviewer_report(
                 (reviewer.output or {}).get("result") or ""
             ) if reviewer else None
+            # Каскад-H (инцидент 29.11.2026): событие review.revision_required
+            # в ядре означает, что вердикт УЖЕ применён (панелью/API или
+            # каскадом) и находки записаны. Требовать от каскада повторного
+            # разбора сырого отчёта было нельзя: у битого отчёта ревьюера
+            # (пара AUDIT_* не в конце, JSON обрывался) parse давал None, и
+            # ревизия после записанного человеком решения зависала навсегда.
             if (
                 review_event
                 and reviewer
-                and reviewer_decision
-                and reviewer_decision.verdict is ReviewVerdict.REVISION_REQUIRED
+                and (reviewer_decision is None
+                     or reviewer_decision.verdict is ReviewVerdict.REVISION_REQUIRED)
             ):
                 slot = steps[index]
                 attempt = int(state["attempts"].get(str(index), 0) or 0) + 1
