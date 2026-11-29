@@ -341,9 +341,18 @@ def _attach_workflow_attribution(tasks: list, *, queue_details: bool = True) -> 
 
 
 @app.get("/api/tasks")
-def api_list_tasks(status: Optional[TaskStatus] = None, limit: int = 50, offset: int = 0):
+def api_list_tasks(
+    status: Optional[TaskStatus] = None,
+    limit: int = 50,
+    offset: int = 0,
+    archived: bool = False,
+):
+    # По умолчанию панель видит только неархивные задачи (поток без мусора);
+    # archived=true — просмотр архива. Внутренние вызовы (диспетчер, бот)
+    # читают tasks напрямую и фильтр не затрагивает.
     tasks = _attach_workflow_attribution(
-        db.list_tasks(status=status, limit=limit, offset=offset))
+        db.list_tasks(status=status, limit=limit, offset=offset,
+                      archived=archived))
     return [_task_with_epf(t) for t in tasks]
 
 
@@ -648,6 +657,35 @@ def api_delete_task(task_id: int):
     if not db.delete_task(task_id):
         raise HTTPException(404, "Task not found")
     return {"ok": True}
+
+
+class TaskArchiveRequest(BaseModel):
+    """Массовая архивация завершённых задач (обратимая, без удаления данных).
+
+    Селекторы комбинируются; нужен хотя бы один. Затрагиваются только
+    терминальные статусы (completed/failed/cancelled) — живые задачи архив
+    не покидают и в архив не попадают.
+    """
+    archived: bool = True
+    task_ids: Optional[list[int]] = None
+    statuses: Optional[list[TaskStatus]] = None
+    older_than_days: Optional[int] = Field(default=None, ge=0)
+    workflow_id: Optional[str] = None
+
+
+@app.post("/api/tasks/archive", response_model=dict)
+def api_archive_tasks(request: TaskArchiveRequest):
+    try:
+        updated = db.set_tasks_archived(
+            request.task_ids,
+            archived=request.archived,
+            statuses=request.statuses,
+            older_than_days=request.older_than_days,
+            workflow_id=request.workflow_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"updated": updated, "archived": request.archived}
 
 
 @app.post("/api/tasks/{task_id}/reset", response_model=dict)

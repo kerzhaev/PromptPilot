@@ -79,6 +79,9 @@ class TaskInDB(BaseModel):
     created_at: datetime
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    # Архивация (обратимая): время, когда задачу убрали из основного потока
+    # панели. Не удаляет данные — только скрывает из списков по умолчанию.
+    archived_at: Optional[datetime] = None
     result: Optional[str] = None
     error: Optional[str] = None
     retry_count: int = 0

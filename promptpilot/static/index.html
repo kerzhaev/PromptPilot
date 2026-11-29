@@ -779,6 +779,8 @@
     <button class="filter-btn" data-filter="completed">Completed</button>
     <button class="filter-btn" data-filter="failed">Failed</button>
     <button class="filter-btn" data-filter="rate_limited">Rate Limited</button>
+    <button id="archiveToggle" class="filter-btn" onclick="toggleArchiveView(event)" title="Показать задачи, убранные из основного потока">🗄 Архив</button>
+    <button class="btn-pause" onclick="archiveCompletedTasks(event)" title="Убрать завершённые задачи из основного потока (обратимо — см. 🗄 Архив)">📦 Архивировать завершённые</button>
     <button id="pauseBtn" class="btn-pause" onclick="toggleWorkerPause()" style="margin-left:auto">⏸ Pause</button>
     <button class="btn-pause" onclick="openPipelines()" style="margin-left:8px">📈 Конвейеры</button>
     <button class="btn-pause" onclick="openSchedule()" style="margin-left:8px">🗓 Расписание</button>
@@ -1095,6 +1097,7 @@ initUiAppearance();
 
 const API = '/api';
 let currentFilter = '';
+let archiveView = false; // 🗄 показ архива вместо основного потока
 let expandedId = null;
 let screenCache = {};  // task id -> {text, status}: экран герд-панели раскрытой карточки
 let providersData = {};
@@ -1269,14 +1272,16 @@ function taskWorkflowBadge(t) {
 }
 
 async function loadTasks() {
-  const params = currentFilter ? `?status=${currentFilter}&limit=100` : '?limit=100';
+  const params = archiveView
+    ? '?archived=true&limit=100'
+    : (currentFilter ? `?status=${currentFilter}&limit=100` : '?limit=100');
   const tasks = await fetchJSON(`${API}/tasks${params}`);
   const list = document.getElementById('taskList');
 
   if (!tasks.length) {
     list.innerHTML = `<div class="empty">
       <div class="empty-icon">&#9744;</div>
-      <div>No tasks${currentFilter ? ' with status "' + currentFilter + '"' : ''}.</div>
+      <div>${archiveView ? 'Архив пуст.' : `No tasks${currentFilter ? ' with status "' + currentFilter + '"' : ''}.`}</div>
     </div>`;
     return;
   }
@@ -1329,7 +1334,9 @@ async function loadTasks() {
         ${scheduleInfo(t)}
         <span class="task-meta">P${t.priority}</span>
         <span class="task-meta">${time}</span>
+        ${archiveView ? `<button class="btn-pause" style="margin-left:8px;padding:1px 8px" title="Вернуть в основной поток" onclick="unarchiveTask(event, ${t.id})">↩ из архива</button>` : ''}
       </div>
+      ${archiveView ? `<div class="task-meta" style="padding:2px 12px">🗄 в архиве${t.completed_at ? ' · завершена ' + timeAgo(t.completed_at) : ''}</div>` : ''}
       ${taskWorkflowBadge(t)}
       <div class="task-detail">
         <div class="detail-label">Prompt</div>
@@ -1622,6 +1629,48 @@ async function deleteTask(e, id) {
   refresh();
 }
 
+// --- Архив задач (обратимый: archived_at, данные остаются в БД) ---
+function toggleArchiveView(e) {
+  e.stopPropagation();
+  archiveView = !archiveView;
+  if (archiveView) {
+    currentFilter = '';
+    document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+    document.getElementById('archiveToggle').classList.add('active');
+  } else {
+    document.getElementById('archiveToggle').classList.remove('active');
+    const allBtn = document.querySelector('.filter-btn[data-filter=""]');
+    if (allBtn) allBtn.classList.add('active');
+  }
+  loadTasks();
+}
+
+async function archiveCompletedTasks(e) {
+  e.stopPropagation();
+  if (!confirm('Убрать завершённые задачи (успех/падение/отменённые) из основного потока в архив?\nДанные останутся в базе — вернуть можно через 🗄 Архив.')) return;
+  try {
+    const res = await fetchJSON(`${API}/tasks/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: true, statuses: ['completed', 'failed', 'cancelled'] }),
+    });
+    toast(res && res.updated != null ? `В архив убрано задач: ${res.updated}` : 'Готово');
+  } catch (err) { toast('Не удалось архивировать: ' + err.message); return; }
+  loadTasks();
+}
+
+async function unarchiveTask(e, id) {
+  e.stopPropagation();
+  try {
+    await fetchJSON(`${API}/tasks/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: false, task_ids: [id] }),
+    });
+  } catch (err) { toast('Не удалось вернуть: ' + err.message); return; }
+  loadTasks();
+}
+
 function toggleTask(id) {
   expandedId = expandedId === id ? null : id;
   loadTasks().then(() => pollScreen());
@@ -1693,9 +1742,11 @@ function copyText(e, text) {
 // --- Filters ---
 document.getElementById('filterBar').addEventListener('click', e => {
   if (!e.target.matches('.filter-btn')) return;
+  if (e.target.id === 'archiveToggle') return; // у архива свой обработчик
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
   e.target.classList.add('active');
   currentFilter = e.target.dataset.filter;
+  archiveView = false;
   loadTasks();
 });
 

@@ -95,8 +95,18 @@ REVISION_REQUIRED или HUMAN_REQUIRED.
 
 Если список незакрытых замечаний выше не пуст, верни в AUDIT_FINDINGS_JSON
 каждый прежний fingerprint: со status=resolved, когда исправление проверено, либо
-со status=open/reopened и вердиктом REVISION_REQUIRED. Не возвращай PASS с
-пустым массивом, пока в реестре есть незакрытые замечания.
+со status=open/reopened и вердиктом REVISION_REQUIRED.
+
+Этап останавливают только незакрытые находки уровня blocker или high: пока в
+реестре есть такая находка, вердикт REVISION_REQUIRED обязателен, и PASS с
+пустым массивом при ней запрещён. Находки уровня medium, low и info этап не
+останавливают: возвращай их со status=accepted_risk и обоснованием в
+payload.note — они остаются в реестре как принятый риск, и их видно. Находку
+в файле ВНЕ разрешённых путей этого этапа тоже помечай accepted_risk, а в
+payload.note укажи «вне разрешённых путей этапа»: такой файл закрывает
+отдельная партия, и держать этап из-за него нельзя. Прежние находки уровня
+medium/low/info, которые по твоей оценке не блокируют этап, возвращай со
+status=accepted_risk — это закрывает их в реестре.
 """
 
 REVISION = (
@@ -215,10 +225,25 @@ def test_stage_texts_keep_role_context_answer_format_and_revision_context(isolat
     assert "EXEC-REPORT-2" in reviewer.prompt
     finish_task(isolated_db, RESOLVED)
 
-    done = isolated_db.get_workflow(workflow.id)
-    assert done.status.value == "completed"
+    # Решение по ревью применяется явно — в бою это делает каскад или
+    # человек (record_review), ядро само PASS из отчёта не выводит.
+    decision = workflows.parse_reviewer_report(RESOLVED)
+    assert decision is not None and decision.verdict.value == "PASS"
+    done = workflows.record_review(
+        workflow.id,
+        decision.model_copy(
+            update={"expected_version": isolated_db.get_workflow(workflow.id).state_version}
+        ),
+    )
+    # В изолированной базе у рана нет диффа: PASS-вердикт честно откладывается
+    # (review.diff_origin_unknown), решение остаётся человеку; автоматика не
+    # съедает паузу (U21) и не выдаёт PASS без доказанного диффа.
+    assert done.status.value == "awaiting_human"
     events = [e.event_type for e in isolated_db.list_workflow_events(workflow.id, limit=1000)]
     assert "automation.paused" not in events
+    assert "review.awaiting_decision" in events
+    assert "finding.updated" in events
+    assert "review.diff_origin_unknown" in events
 
 
 def test_sections_already_placed_by_the_stage_text_are_not_repeated(isolated_db):

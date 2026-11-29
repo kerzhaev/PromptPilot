@@ -470,6 +470,7 @@ MIGRATIONS = [
     "ALTER TABLE notifications ADD COLUMN pane_id TEXT",
     "ALTER TABLE notifications ADD COLUMN machine TEXT",
     "ALTER TABLE notifications ADD COLUMN kind TEXT",
+    "ALTER TABLE tasks ADD COLUMN archived_at TEXT",
     "ALTER TABLE workflows ADD COLUMN current_stage_id TEXT",
     "ALTER TABLE workflow_memory ADD COLUMN scope_stage TEXT",
     """CREATE TABLE IF NOT EXISTS workflow_plans (
@@ -576,6 +577,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _now_minus_days(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
 def _to_utc_iso(dt: Optional[datetime]) -> Optional[str]:
     """Canonical aware-UTC ISO string for the queue's string comparison.
 
@@ -603,7 +608,8 @@ def _row_to_task(row: sqlite3.Row) -> TaskInDB:
     d.pop("budget_wait_scope", None)
     d.pop("budget_wait_started_at", None)
     d.pop("pipeline_priority_restore", None)
-    for field in ("scheduled_at", "next_run_at", "created_at", "started_at", "completed_at"):
+    for field in ("scheduled_at", "next_run_at", "created_at", "started_at", "completed_at",
+                  "archived_at"):
         d[field] = _parse_dt(d[field])
     return TaskInDB(**d)
 
@@ -1368,35 +1374,98 @@ def list_tasks(
     limit: int = 50,
     offset: int = 0,
     statuses: Optional[list] = None,
+    archived: Optional[bool] = None,
 ):
     """statuses — a list of TaskStatus/str values for multi-status filters
-    (e.g. the bot's «Активные» view = pending+running+rate_limited)."""
+    (e.g. the bot's «Активные» view = pending+running+rate_limited).
+
+    archived: None = без фильтра (все внутренние вызовы — диспетчер, бот —
+    видят всё как раньше); False = только неархивные (вид панели по
+    умолчанию); True = только архивные."""
     select = (
         "SELECT tasks.*, task_series.title AS series_title, "
         "COALESCE(task_series.paused, 0) AS series_paused FROM tasks "
         "LEFT JOIN task_series ON task_series.id = tasks.series_id"
     )
+    conditions, params = [], []
+    if archived is True:
+        conditions.append("tasks.archived_at IS NOT NULL")
+    elif archived is False:
+        conditions.append("tasks.archived_at IS NULL")
+    if statuses:
+        conditions.append(
+            "tasks.status IN (" + ",".join("?" * len(statuses)) + ")")
+        params.extend(
+            s.value if hasattr(s, "value") else s for s in statuses)
+    elif status:
+        conditions.append("tasks.status = ?")
+        params.append(status.value)
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     with _connect() as conn:
-        if statuses:
-            vals = [s.value if hasattr(s, "value") else s for s in statuses]
-            marks = ",".join("?" * len(vals))
-            rows = conn.execute(
-                f"{select} WHERE tasks.status IN ({marks})"
-                " ORDER BY tasks.created_at DESC LIMIT ? OFFSET ?",
-                (*vals, limit, offset),
-            ).fetchall()
-        elif status:
-            rows = conn.execute(
-                f"{select} WHERE tasks.status = ? "
-                "ORDER BY tasks.created_at DESC LIMIT ? OFFSET ?",
-                (status.value, limit, offset),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"{select} ORDER BY tasks.created_at DESC LIMIT ? OFFSET ?",
-                (limit, offset),
-            ).fetchall()
+        rows = conn.execute(
+            f"{select}{where} ORDER BY tasks.created_at DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
         return [_row_to_task(r) for r in rows]
+
+
+# Архивировать можно только завершённые задачи: running нельзя по определению
+# (это живой ран), pending/rate_limited — ещё не сыгравшие свою роль.
+ARCHIVABLE_TASK_STATUSES = ("completed", "failed", "cancelled")
+
+
+def set_tasks_archived(
+    task_ids: Optional[list] = None,
+    *,
+    archived: bool = True,
+    statuses: Optional[list] = None,
+    older_than_days: Optional[int] = None,
+    workflow_id: Optional[str] = None,
+) -> int:
+    """Массовая архивация завершённых задач (обратимо: archived_at=now / NULL).
+
+    Селекторы комбинируются; без хотя бы одного возвращается 0. Вне
+    зависимости от селекторов затрагиваются только задачи в терминальных
+    статусах (completed/failed/cancelled) — running/pending/rate_limited
+    физически не могут попасть под UPDATE.
+    """
+    selectors = [bool(task_ids), bool(statuses),
+                 older_than_days is not None, bool(workflow_id)]
+    if not any(selectors):
+        raise ValueError("нужен хотя бы один селектор: task_ids, statuses, "
+                         "older_than_days или workflow_id")
+    stamp = _now() if archived else None
+    conditions, params = [], []
+    marks = ",".join("?" * len(ARCHIVABLE_TASK_STATUSES))
+    conditions.append(f"status IN ({marks})")
+    params.extend(ARCHIVABLE_TASK_STATUSES)
+    if task_ids:
+        marks = ",".join("?" * len(task_ids))
+        conditions.append(f"id IN ({marks})")
+        params.extend(task_ids)
+    if statuses:
+        vals = [s.value if hasattr(s, "value") else s for s in statuses]
+        unknown = [v for v in vals if v not in ARCHIVABLE_TASK_STATUSES]
+        if unknown:
+            raise ValueError(f"архивировать можно только {ARCHIVABLE_TASK_STATUSES}, "
+                             f"получены: {unknown}")
+        marks = ",".join("?" * len(vals))
+        conditions.append(f"status IN ({marks})")
+        params.extend(vals)
+    if older_than_days is not None:
+        conditions.append("completed_at IS NOT NULL AND completed_at <= ?")
+        params.append(_now_minus_days(older_than_days))
+    if workflow_id:
+        conditions.append("workflow_id = ?")
+        params.append(workflow_id)
+    if not archived:
+        conditions.append("archived_at IS NOT NULL")
+    with _connect() as conn:
+        cur = conn.execute(
+            f"UPDATE tasks SET archived_at = ? WHERE {' AND '.join(conditions)}",
+            (stamp, *params),
+        )
+        return cur.rowcount
 
 
 def recent_working_dirs(limit: int = 8, machine: Optional[str] = None) -> list:
