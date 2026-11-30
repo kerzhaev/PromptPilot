@@ -471,6 +471,12 @@ MIGRATIONS = [
     "ALTER TABLE notifications ADD COLUMN machine TEXT",
     "ALTER TABLE notifications ADD COLUMN kind TEXT",
     "ALTER TABLE tasks ADD COLUMN archived_at TEXT",
+    # The panel's default view is «not archived»; without an index the query
+    # scans every task and joins the whole series table (incident 30.11.2026:
+    # GET /api/tasks?archived=false took 20+ s under load while the database
+    # itself answered in milliseconds). The index is created here — after the
+    # column it covers exists.
+    "CREATE INDEX IF NOT EXISTS idx_tasks_archived_at ON tasks(archived_at)",
     "ALTER TABLE workflows ADD COLUMN current_stage_id TEXT",
     "ALTER TABLE workflow_memory ADD COLUMN scope_stage TEXT",
     """CREATE TABLE IF NOT EXISTS workflow_plans (
