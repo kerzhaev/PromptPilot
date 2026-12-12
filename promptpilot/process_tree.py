@@ -27,6 +27,7 @@ if os.name == "nt":  # pragma: no branch - definitions are platform-specific
     from ctypes import wintypes
 
     _CREATE_SUSPENDED = 0x00000004
+    _CREATE_NO_WINDOW = 0x08000000
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
     _PROCESS_TERMINATE = 0x0001
@@ -214,7 +215,8 @@ class OwnedProcess:
         job = _new_windows_job()
         process = None
         try:
-            flags = int(kwargs.pop("creationflags", 0)) | _CREATE_SUSPENDED
+            flags = (int(kwargs.pop("creationflags", 0)) | _CREATE_SUSPENDED
+                            | _CREATE_NO_WINDOW)
             process = subprocess.Popen(args, creationflags=flags, **kwargs)
             _assign_windows_process(job, process.pid)
             _resume_windows_process(process.pid)
