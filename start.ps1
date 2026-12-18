@@ -122,14 +122,21 @@ $cascade = Start-Process $addonPython -ArgumentList @('-X', 'utf8', "$PSScriptRo
 $pids.cascade = $cascade.Id
 Write-Host "  Cascade PID $($cascade.Id)   logs\cascade-review.log" -ForegroundColor Green
 
-if (Test-PromptPilotCommandLine 'verdict-repair-watcher\.py') {
-    Write-Host "  Verdict watcher already running" -ForegroundColor DarkGray
-} else {
-    $watcher = Start-Process $addonPython.replace('python.exe','pythonw.exe') -ArgumentList @('-X', 'utf8', "$PSScriptRoot\verdict-repair-watcher.py") `
-        -WorkingDirectory $PSScriptRoot -RedirectStandardOutput "$logDir\verdict-repair-watcher.stdout.log" `
-        -RedirectStandardError "$logDir\verdict-repair-watcher.stderr.log" -WindowStyle Hidden -PassThru
-    $pids.verdict_watcher = $watcher.Id
-    Write-Host "  Verdict watcher PID $($watcher.Id)   logs\verdict-repair-watcher.stdout.log" -ForegroundColor Green
+# Наблюдатель вердиктов снят с автозапуска 18.12.2026 (приказ владельца):
+# он возобновлял остановки по протухшим событиям (PP-IV2-13/14) и каждые 20 с
+# эскалировал давно завершённую задачу. Скрипт остаётся в репозитории; запуск —
+# только явным PP_VERDICT_WATCHER=1 после починки (дедуп по seq, пропуск
+# удержаний каскада и терминальных задач).
+if ($env:PP_VERDICT_WATCHER -eq '1') {
+    if (Test-PromptPilotCommandLine 'verdict-repair-watcher\.py') {
+        Write-Host "  Verdict watcher already running" -ForegroundColor DarkGray
+    } else {
+        $watcher = Start-Process $addonPython.replace('python.exe','pythonw.exe') -ArgumentList @('-X', 'utf8', "$PSScriptRoot\verdict-repair-watcher.py") `
+            -WorkingDirectory $PSScriptRoot -RedirectStandardOutput "$logDir\verdict-repair-watcher.stdout.log" `
+            -RedirectStandardError "$logDir\verdict-repair-watcher.stderr.log" -WindowStyle Hidden -PassThru
+        $pids.verdict_watcher = $watcher.Id
+        Write-Host "  Verdict watcher PID $($watcher.Id)   logs\verdict-repair-watcher.stdout.log" -ForegroundColor Green
+    }
 }
 
 # Flows runner: only when there are flows to run.
