@@ -5,14 +5,16 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from .config import DB_DIR, DB_PATH
+from . import fix_source_wait
+from .config import DB_DIR, DB_PATH, DB_OBSERVATION_ONLY
 from .models import (
     FindingStatus,
     Stats,
@@ -73,12 +75,38 @@ CREATE TABLE IF NOT EXISTS tasks (
     worktree_branch TEXT,
     note TEXT,
     budget_wait_scope TEXT,
+    merge_checkpoint_gate TEXT,
     budget_wait_started_at TEXT,
     pipeline_priority_restore INTEGER,
     verdict TEXT
     ,series_id INTEGER REFERENCES task_series(id)
     ,rights TEXT
 );
+
+-- Waiting for a FIX queue snapshot does not reserve GitHub budget.
+CREATE TABLE IF NOT EXISTS pipeline_fix_source_waits (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    series_id INTEGER NOT NULL,
+    profile_hash TEXT NOT NULL,
+    execution TEXT NOT NULL,
+    waiting_since TEXT NOT NULL,
+    seen_revision INTEGER NOT NULL,
+    seen_epoch INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    ready_guard TEXT
+);
+-- Keep MERGE readiness separate: an older worker must never interpret it as a ready FIX.
+CREATE TABLE IF NOT EXISTS pipeline_merge_source_waits (
+    task_id INTEGER PRIMARY KEY REFERENCES pipeline_fix_source_waits(task_id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    ready_guard TEXT
+);
+CREATE TRIGGER IF NOT EXISTS pipeline_fix_source_wait_finished
+AFTER UPDATE OF status ON tasks WHEN NEW.status NOT IN ('pending','running')
+BEGIN
+    DELETE FROM pipeline_fix_source_waits WHERE task_id=NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS task_token_usage (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -170,6 +198,39 @@ CREATE TABLE IF NOT EXISTS pipeline_snapshots (
     captured_at TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tail_discovery (
+    repository TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    checkpoint_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tail_candidates (
+    repository TEXT NOT NULL REFERENCES tail_discovery(repository) ON DELETE RESTRICT,
+    pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+    merged_at TEXT NOT NULL,
+    head TEXT NOT NULL,
+    base TEXT NOT NULL,
+    last_observed_at TEXT NOT NULL,
+    pass_token TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    classified_revision INTEGER,
+    state TEXT NOT NULL DEFAULT 'pending-proof',
+    review_id TEXT,
+    review_updated_at TEXT,
+    review_body_digest TEXT,
+    epoch_digest TEXT,
+    completion_kind TEXT,
+    completion_digest TEXT,
+    next_check_at TEXT,
+    last_reason TEXT,
+    recovery_json TEXT,
+    proof_error TEXT,
+    PRIMARY KEY (repository, pr_number)
+);
+CREATE INDEX IF NOT EXISTS idx_tail_candidates_pass
+    ON tail_candidates(repository, pass_token, pr_number);
 
 CREATE TABLE IF NOT EXISTS pipeline_target_reservations (
     repository TEXT NOT NULL,
@@ -539,8 +600,18 @@ MIGRATIONS = [
     "ALTER TABLE pipeline_target_reservations ADD COLUMN herdr_workspace_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE pipeline_target_reservations ADD COLUMN strict_lifetime INTEGER NOT NULL DEFAULT 0 CHECK(strict_lifetime IN (0, 1))",
     "ALTER TABLE tasks ADD COLUMN budget_wait_scope TEXT",
+    "ALTER TABLE tasks ADD COLUMN merge_checkpoint_gate TEXT",
     "CREATE INDEX IF NOT EXISTS idx_tasks_budget_wait ON tasks(budget_wait_scope, status, priority)",
     "ALTER TABLE tasks ADD COLUMN pipeline_priority_restore INTEGER",
+    "ALTER TABLE tail_candidates ADD COLUMN classified_revision INTEGER",
+    "ALTER TABLE tail_candidates ADD COLUMN recovery_json TEXT",
+    "ALTER TABLE tail_candidates ADD COLUMN proof_error TEXT",
+    """CREATE INDEX IF NOT EXISTS idx_tail_candidates_age
+       ON tail_candidates(repository, base, merged_at, pr_number)
+       WHERE classified_revision IS NOT revision OR state IN ('ready', 'pending-proof')""",
+    """CREATE INDEX IF NOT EXISTS idx_tail_candidates_due
+       ON tail_candidates(repository, base, next_check_at, pr_number)
+       WHERE classified_revision = revision AND state != 'ready' AND next_check_at IS NOT NULL""",
     "ALTER TABLE tasks ADD COLUMN budget_wait_started_at TEXT",
     "CREATE INDEX IF NOT EXISTS idx_tasks_budget_wait_fairness ON tasks(budget_wait_scope, status, budget_wait_started_at, priority, id)",
     # 1С-доработка (epf_tools): связь PP-задачи с проектом обработки
@@ -575,6 +646,8 @@ PIPELINE_TARGET_RESERVATION_SCHEMA_VERSION = "pipeline_target_reservations_v1"
 PIPELINE_TARGET_ATTEMPT_SCHEMA_VERSION = "pipeline_target_reservations_attempt_v2"
 PIPELINE_TARGET_OWNERSHIP_SCHEMA_VERSION = "pipeline_target_reservations_ownership_v3"
 PIPELINE_TARGET_HERDR_SCHEMA_VERSION = "pipeline_target_reservations_herdr_v4"
+TAIL_DISCOVERY_SCHEMA_VERSION = "tail_discovery_v1"
+TAIL_CLASSIFICATION_SCHEMA_VERSION = "tail_classification_v1"
 PIPELINE_BUDGET_WAITER_FAIRNESS_SCHEMA_VERSION = \
     "pipeline_github_budget_waiter_fairness_v1"
 
@@ -621,7 +694,15 @@ def _row_to_task(row: sqlite3.Row) -> TaskInDB:
 
 
 @contextmanager
-def _connect(immediate: bool = False):
+def _connect(immediate: bool = False, *, initializing=False):
+    global _deferred_init
+    if DB_OBSERVATION_ONLY.get():
+        raise RuntimeError("a passive observation cannot open a writable connection")
+    if _deferred_init and not initializing:
+        with _deferred_init_lock:
+            if _deferred_init:
+                init_db()
+                _deferred_init = False
     DB_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     try:
@@ -643,7 +724,7 @@ INIT_DB_BUSY_DELAYS = (0.1, 0.5, 1.0, 2.0, 4.0)
 
 
 def _init_db_once():
-    with _connect() as conn:
+    with _connect(initializing=True) as conn:
         # Journal mode is persistent database state, not a per-connection
         # setting. Reasserting it on every connection needlessly turns an
         # otherwise read-only open into a lock-taking operation and can make a
@@ -699,6 +780,14 @@ def _init_db_once():
             """INSERT OR IGNORE INTO schema_migrations (version, applied_at)
                VALUES (?, ?)""",
             (PIPELINE_TARGET_HERDR_SCHEMA_VERSION, _now()),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            (TAIL_DISCOVERY_SCHEMA_VERSION, _now()),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            (TAIL_CLASSIFICATION_SCHEMA_VERSION, _now()),
         )
         fairness_migrated = conn.execute(
             "SELECT 1 FROM schema_migrations WHERE version = ?",
@@ -1488,6 +1577,22 @@ def recent_working_dirs(limit: int = 8, machine: Optional[str] = None) -> list:
         return [r["working_dir"] for r in rows]
 
 
+class TaskClaimBusy(sqlite3.OperationalError):
+    """SQLite refused entry before the task-claim transaction body ran."""
+
+
+def _is_sqlite_claim_contention(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        # Extended SQLite results retain the primary code in their low byte.
+        return isinstance(code, int) and code & 0xff in (5, 6)  # BUSY, LOCKED
+    # Python 3.10 does not expose SQLite result codes. Only canonical lock
+    # messages qualify; I/O, corruption and other operational errors must fail.
+    message = str(error).lower()
+    return any(message == text or message.startswith(text + ": ") for text in (
+        "database is locked", "database table is locked", "database schema is locked"))
+
+
 def get_next_runnable(
         busy_keys=(), key_fn=None, order_key_fn=None, *,
         budget_wait_scope: str | None = None,
@@ -1510,7 +1615,19 @@ def get_next_runnable(
     """
     now = _now()
     busy = set(busy_keys or ())
-    with _connect(immediate=True) as conn:
+    with ExitStack() as transaction:
+        try:
+            conn = transaction.enter_context(_connect(immediate=True))
+        except sqlite3.OperationalError as exc:
+            # _connect has not yielded: no pause/fairness/selection or task
+            # mutation has run. Do not catch body/commit/rollback errors here.
+            if not _is_sqlite_claim_contention(exc):
+                raise
+            deferred = TaskClaimBusy(str(exc))
+            for name in ("sqlite_errorcode", "sqlite_errorname"):
+                if hasattr(exc, name):
+                    setattr(deferred, name, getattr(exc, name))
+            raise deferred from exc
         paused = conn.execute(
             "SELECT value FROM settings WHERE key = 'worker_paused'"
         ).fetchone()
@@ -1547,7 +1664,10 @@ def get_next_runnable(
         # task is found — a hard LIMIT could hide a free task behind a wall of
         # conflicting ones. Rows are materialised before any UPDATE so claiming
         # one doesn't disturb the iteration.
-        limit_clause = "" if (busy or order_key_fn is not None
+        source_task_id = fix_source_wait.preferred(conn, now)
+        merge_task_id = fix_source_wait.preferred_merge(conn, now)
+        has_source_waiter = source_task_id is not None or merge_task_id is not None
+        limit_clause = "" if (busy or order_key_fn is not None or has_source_waiter
                               or fairness_task_id is not None) else " LIMIT 1"
         rows = conn.execute(
             f"""SELECT * FROM tasks
@@ -1569,8 +1689,9 @@ def get_next_runnable(
             if order_key_fn is not None and policy_rank is None:
                 continue
             fairness_rank = 0 if task.id == fairness_task_id else 1
-            candidates.append(((fairness_rank, policy_rank), position, task))
-        if order_key_fn is not None or fairness_task_id is not None:
+            source_rank = (task.id != merge_task_id, task.id != source_task_id)
+            candidates.append(((fairness_rank, source_rank, policy_rank), position, task))
+        if order_key_fn is not None or fairness_task_id is not None or has_source_waiter:
             candidates.sort(key=lambda item: (item[0], item[1]))
         for _rank, _position, task in candidates:
             started_at = _now()
@@ -1581,6 +1702,10 @@ def get_next_runnable(
                 (started_at, task.id),
             )
             if cur.rowcount:
+                if task.id == merge_task_id:
+                    conn.execute("UPDATE pipeline_merge_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
+                if task.id == source_task_id:
+                    conn.execute("UPDATE pipeline_fix_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
                 return get_task(task.id, conn=conn)
         return None
 
@@ -1813,7 +1938,8 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
                *, hard_not_before: bool = False,
                budget_wait_scope: str | None = None,
                budget_wait_revision: int | None = None,
-               expected_started_at=None) -> bool:
+               source_wait: dict | None = None,
+               expected_started_at=None, honor_cancel: bool = False) -> bool:
     """Return a claimed task to pending without consuming a retry attempt.
 
     Used by deterministic pipeline dependency gates. This is waiting, not a
@@ -1843,7 +1969,7 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
     elif budget_wait_revision is not None:
         raise ValueError("budget wait revision requires a scope")
     deadline = _to_utc_iso(next_run_at)
-    with _connect(immediate=budget_wait_scope is not None) as conn:
+    with _connect(immediate=budget_wait_scope is not None or source_wait is not None) as conn:
         # Close the release-before-defer race. If the reservation ledger moved
         # after admission observed contention, the sole wake may already have
         # happened. Requeue immediately, but preserve the durable priority
@@ -1860,6 +1986,9 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
         if attempt is not None:
             where += " AND started_at = ?"
             values.append(attempt)
+        if honor_cancel:
+            where += " AND NOT EXISTS (SELECT 1 FROM settings WHERE key=? AND value='1')"
+            values.append(f"cancel_task:{task_id}")
         cur = conn.execute(
             """UPDATE tasks SET status = 'pending', scheduled_at = ?,
                       next_run_at = ?, started_at = NULL,
@@ -1876,6 +2005,10 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
             values,
         )
         if cur.rowcount:
+            if source_wait is not None and not hard_not_before and budget_wait_scope is None:
+                fix_source_wait.record(conn, task_id, source_wait, reason)
+            elif not (budget_wait_scope and reason and fix_source_wait.retain_merge_budget_wait(conn, task_id, reason)):
+                conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
             _drop_cancel_flag(conn, task_id)
             _release_task_pipeline_targets(conn, task_id, attempt)
         return cur.rowcount > 0
@@ -1952,6 +2085,8 @@ def update_priority(task_id: int, priority: int) -> bool:
                WHERE id = ? AND status IN ('pending', 'rate_limited')""",
             (priority, _now(), task_id),
         )
+        if cur.rowcount:
+            conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         return cur.rowcount > 0
 
 
@@ -2194,7 +2329,7 @@ SERIES_EDITABLE_FIELDS = ("title", "base_recurrence", "temporary_recurrence",
                           "model", "effort", "priority", "task_timeout")
 
 
-def update_series(series_id: int, fields: dict) -> bool:
+def update_series(series_id: int, fields: dict, *, connection=None) -> bool:
     fields = {k: v for k, v in fields.items() if k in SERIES_EDITABLE_FIELDS}
     if not fields:
         return False
@@ -2209,7 +2344,7 @@ def update_series(series_id: int, fields: dict) -> bool:
         fields["temporary_empty_count"] = 0
     fields["updated_at"] = _now()
     sets = ", ".join(f"{k} = ?" for k in fields)
-    with _connect(immediate=True) as conn:
+    with (_connect(immediate=True) if connection is None else nullcontext(connection)) as conn:
         current = conn.execute(
             "SELECT provider FROM task_series WHERE id = ? AND ended_at IS NULL",
             (series_id,),
@@ -2601,9 +2736,8 @@ def _pause_pipeline_series_on_repeated_blocker(
     ).fetchone()
     if not current or current["status"] != "completed":
         return _continue_pipeline_recurrence()
-    from .pipeline_item_holds import record
-    if record(conn, series_id, current_task_id, current["verdict"], current["result"]):
-        # Measured item handoffs park the target, not unrelated future work.
+    from .pipeline_item_holds import handle_blocker
+    if handle_blocker(conn, series_id, current_task_id, current["verdict"], current["result"]):
         return _continue_pipeline_recurrence()
     current_details = _pipeline_blocker_details(
         current["verdict"], current["result"])
@@ -2809,7 +2943,7 @@ def repair_active_series_occurrences(
             ).fetchone() is not None:
                 continue
             latest = conn.execute(
-                """SELECT id, status, completed_at FROM tasks WHERE series_id = ?
+                """SELECT * FROM tasks WHERE series_id = ?
                    ORDER BY id DESC LIMIT 1""",
                 (series_id,),
             ).fetchone()
@@ -2830,6 +2964,11 @@ def repair_active_series_occurrences(
             recurrence = _effective_series_recurrence(dict(series), anchor)
             scheduled_at = (datetime.now(timezone.utc) if has_wake
                             else parse_recurrence(recurrence, now=anchor))
+            if scheduled_at and not has_wake and latest["verdict"] == "ПУСТО":
+                from .merge_ci_wait import defer_time
+                hint = defer_time(_row_to_task(latest), conn=conn)
+                if hint is not None:
+                    scheduled_at = min(scheduled_at, hint)
             if (scheduled_at is not None and _recreate_series_occurrence(
                     conn, series_id, series, scheduled_at)):
                 # The immediate repaired occurrence itself satisfies a wake
@@ -3362,7 +3501,7 @@ def wake_series_once(series_id: Optional[int], latch_key: str,
 
 
 def wake_series_group_once(series_ids: list[int], latch_key: str,
-                           fingerprint: Optional[str], *, cache_guard: dict) -> list[int]:
+                           fingerprint: Optional[str], *, cache_guard: dict, expected_setting: tuple[str, str] | None = None) -> list[int]:
     """Atomically apply one diagnostic wake to every configured replica."""
     normalized = []
     for value in series_ids:
@@ -3373,6 +3512,9 @@ def wake_series_group_once(series_ids: list[int], latch_key: str,
             "SELECT value FROM settings WHERE key = 'worker_paused'"
         ).fetchone()
         if paused and paused["value"] == "1":
+            return []
+        if expected_setting is not None and not conn.execute(
+                "SELECT 1 FROM settings WHERE key=? AND value=?", expected_setting).fetchone():
             return []
         if not _pipeline_cache_guard_matches(conn, cache_guard):
             return []
@@ -3548,6 +3690,8 @@ def update_task_fields(task_id: int, fields: dict) -> bool:
             "WHERE id = ? AND status IN ('pending', 'rate_limited')",
             (*values, task_id),
         )
+        if cur.rowcount and (explicit_reschedule or "priority" in fields):
+            conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         return cur.rowcount > 0
 
 
@@ -4170,6 +4314,15 @@ def _pipeline_budget_vector(value, name: str) -> dict:
     return result
 
 
+def _pipeline_final_source_cost(value, queue_id, route, combined_cost):
+    credit = _pipeline_budget_vector(value, "final Source cost")
+    if (queue_id != "merge" or route not in ("skill", "fallback_targeted", "merge_confirmation", "merge_full_confirmation")
+            or not any(credit.values())
+            or any(amount > combined_cost[resource] for resource, amount in credit.items())):
+        raise ValueError("invalid final Source credit for execution reservation")
+    return credit
+
+
 def _load_pipeline_budget_reservations(conn, key: str) -> list[dict]:
     row = conn.execute(
         "SELECT value FROM settings WHERE key = ?", (key,)
@@ -4210,13 +4363,17 @@ def _load_pipeline_budget_reservations(conn, key: str) -> list[dict]:
                 raise ValueError("duplicate reservation ledger item")
             seen_tokens.add(token)
             seen_attempts.add(attempt)
-            result.append({
+            reservation = {
                 "token": token, "task_id": task_id,
                 "task_started_at": started_at,
                 "profile_id": item["profile_id"],
                 "queue_id": item["queue_id"], "route": item["route"],
                 "cost": cost, "created_at": float(item["created_at"]),
-            })
+            }
+            if "final_source_cost" in item:
+                reservation["final_source_cost"] = _pipeline_final_source_cost(
+                    item["final_source_cost"], item["queue_id"], item["route"], cost)
+            result.append(reservation)
         return result
     except (KeyError, OverflowError, TypeError, ValueError,
             json.JSONDecodeError) as exc:
@@ -4257,7 +4414,7 @@ def _active_pipeline_budget_reservations(conn, values: list[dict]) -> tuple[list
 
 
 def _pipeline_source_refresh_state(conn, scope, task_id, profile_id, queue_id, route_costs,
-                                   starvation_timeout_seconds=0):
+                                   starvation_timeout_seconds=0, *, bounded_route=None):
     """Read an admitted running attempt without pruning any foreign ledger."""
     from .config import TASK_TIMEOUT
     from .task_identity import task_execution_fingerprint
@@ -4267,7 +4424,7 @@ def _pipeline_source_refresh_state(conn, scope, task_id, profile_id, queue_id, r
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     session = row["session_id"] or row["herdr_pane"] if row is not None else None
     if (row is None or row["status"] != "running" or not row["series_id"]
-            or not isinstance(session, str) or not session
+            or bounded_route is None and (not isinstance(session, str) or not session)
             or row["machine"] or row["detached"]):
         raise ValueError("source refresh requires a live local Native session")
     series = conn.execute("SELECT paused,ended_at FROM task_series WHERE id=?",
@@ -4285,8 +4442,11 @@ def _pipeline_source_refresh_state(conn, scope, task_id, profile_id, queue_id, r
     if (started.tzinfo is None or started.timestamp() > now
             or timeout and now >= started.timestamp() + timeout):
         raise ValueError("source refresh attempt lifetime is invalid")
+    if bounded_route not in (None, "merge_confirmation", "merge_full_confirmation", "merge_receipt", "merge_ci_poll"):
+        raise ValueError("unsupported Native-only continuation route")
+    routes = (bounded_route,) if bounded_route else ("skill", "fallback_targeted")
     costs = {route: _pipeline_budget_vector(route_costs[route], f"continuation {route} cost")
-             for route in ("skill", "fallback_targeted")}
+             for route in routes}
     key = _pipeline_github_budget_reservation_key(scope)
     values = _load_pipeline_budget_reservations(
         conn, key)
@@ -4299,8 +4459,12 @@ def _pipeline_source_refresh_state(conn, scope, task_id, profile_id, queue_id, r
     own = [r for r in values if r["task_id"] == task_id]
     if (len(own) != 1 or own[0]["task_started_at"] != row["started_at"]
             or own[0]["profile_id"] != profile_id or own[0]["queue_id"] != queue_id
-            or own[0]["route"] not in costs
-            or own[0]["cost"] != costs[own[0]["route"]]):
+            or own[0]["route"] not in costs):
+        raise ValueError("source refresh requires its exact existing execution reservation")
+    credit = own[0].get("final_source_cost")
+    base_cost = costs[own[0]["route"]]
+    if any(own[0]["cost"][r] != base_cost[r] + (credit[r] if credit else 0)
+           for r in base_cost):
         raise ValueError("source refresh requires its exact existing execution reservation")
     active, _changed = _active_pipeline_budget_reservations(conn, values)
     guard = {"scope": scope, "task_id": task_id, "started_at": row["started_at"],
@@ -4308,13 +4472,13 @@ def _pipeline_source_refresh_state(conn, scope, task_id, profile_id, queue_id, r
              "series_id": row["series_id"],
              "priority": row["priority"], "profile_id": profile_id, "queue_id": queue_id,
              "execution_sha256": task_execution_fingerprint(row),
-             "route": own[0]["route"], "cost": dict(own[0]["cost"]),
+             "route": own[0]["route"], "cost": dict(base_cost),
              "route_costs": costs, "token": own[0]["token"]}
     waiting = _pipeline_github_budget_waiter_summary(conn, scope,
         starvation_timeout_seconds=starvation_timeout_seconds, now=now)
     return {"guard": guard, "totals": {r: sum(v["cost"][r] for v in active)
                                         for r in _PIPELINE_GITHUB_BUDGET_RESOURCES},
-            "count": len(active), "items": active,
+            "count": len(active), "items": active, "final_source_cost": credit,
             "revision": _pipeline_github_budget_revision(conn, scope),
             "woken_waiters": {"count": 0, "min_priority": None}, "waiting_waiters": waiting}
 
@@ -4331,9 +4495,35 @@ def pipeline_source_refresh_state(scope, task_id, profile_id, queue_id, route_co
 def _pipeline_source_refresh_guard_matches(conn, guard):
     try:
         observed = _pipeline_source_refresh_state(conn, guard["scope"], guard["task_id"],
-            guard["profile_id"], guard["queue_id"], guard["route_costs"])
+            guard["profile_id"], guard["queue_id"], guard["route_costs"],
+            bounded_route=(guard["route"] if guard["route"] in ("merge_confirmation", "merge_full_confirmation", "merge_receipt", "merge_ci_poll") else None))
         return observed["guard"] == guard
     except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def spend_pipeline_final_source_credit(guard, scan_lease_guard, expected_revision, expected_cost) -> bool:
+    """Spend one MERGE Source credit while the bound scan holds the account lease."""
+    if (not isinstance(guard, dict) or not isinstance(scan_lease_guard, dict)
+            or not guard.get("scope") or scan_lease_guard.get("continuation") != guard
+            or scan_lease_guard.get("scope") != guard["scope"]
+            or type(expected_revision) is not int or expected_revision < 0):
+        return False
+    credit = _pipeline_budget_vector(expected_cost, "expected final Source cost")
+    scope = guard["scope"]
+    with _connect(immediate=True) as conn:
+        if (not _pipeline_scan_lease_guard_matches(conn, scan_lease_guard)
+                or _pipeline_github_budget_revision(conn, scope) != expected_revision):
+            return False
+        key = _pipeline_github_budget_reservation_key(scope)
+        values = _load_pipeline_budget_reservations(conn, key)
+        for item in values:
+            if item["token"] == guard["token"] and item.get("final_source_cost") == credit:
+                item["cost"] = dict(guard["cost"])
+                del item["final_source_cost"]
+                _write_pipeline_budget_reservations(conn, key, values)
+                _advance_pipeline_github_budget_revision(conn, scope)
+                return True
         return False
 
 
@@ -4614,11 +4804,13 @@ def record_pipeline_github_rate_snapshot(
 
 def get_pipeline_github_rate_snapshot(scope: str) -> Optional[dict]:
     """Return the last locally observed GitHub limits without network I/O."""
-    key = _pipeline_github_rate_snapshot_key(scope)
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
+        return _read_pipeline_github_rate_snapshot(conn, scope)
+
+
+def _read_pipeline_github_rate_snapshot(conn, scope: str) -> Optional[dict]:
+    key = _pipeline_github_rate_snapshot_key(scope)
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     if row is None:
         return None
     try:
@@ -4653,7 +4845,8 @@ def reserve_pipeline_github_budget(
         starvation_timeout_seconds: int = 0,
         now: Optional[float] = None,
         scan_lease_guard: Optional[dict] = None,
-        expected_revision: Optional[int] = None) -> dict:
+        expected_revision: Optional[int] = None,
+        final_source_cost: Optional[dict] = None) -> dict:
     """Atomically reserve quota for one exact running task attempt."""
     key = _pipeline_github_budget_reservation_key(scope)
     if not _valid_pipeline_scan_token(token):
@@ -4673,6 +4866,8 @@ def reserve_pipeline_github_budget(
         raise ValueError(
             "expected pipeline budget revision must be a non-negative integer")
     requested = _pipeline_budget_vector(cost, "cost")
+    if final_source_cost is not None:
+        final_source_cost = _pipeline_final_source_cost(final_source_cost, queue_id, route, requested)
     floor = _pipeline_budget_vector(minimum_remaining, "minimum_remaining")
     starvation_timeout_seconds = _pipeline_budget_starvation_timeout(
         starvation_timeout_seconds)
@@ -4739,7 +4934,9 @@ def reserve_pipeline_github_budget(
             item = own[0]
             if (item["task_id"] != task_id
                     or item["task_started_at"] != task_started_at
-                    or item["cost"] != requested or item["route"] != route):
+                    or item["cost"] != requested or item["route"] != route
+                    or item["queue_id"] != queue_id or item["profile_id"] != profile_id
+                    or item.get("final_source_cost") != final_source_cost):
                 raise ValueError("pipeline budget token was reused inconsistently")
             conn.execute(
                 """UPDATE tasks
@@ -4875,12 +5072,16 @@ def reserve_pipeline_github_budget(
                     "effective_after": after, "active_reservations": len(active),
                     "revision": revision}
 
-        active.append({
+        reservation = {
             "token": token, "task_id": task_id,
             "task_started_at": task_started_at, "profile_id": profile_id,
             "queue_id": queue_id, "route": route, "cost": requested,
             "created_at": created_at,
-        })
+        }
+        if final_source_cost is not None:
+            reservation["final_source_cost"] = final_source_cost
+        active.append(reservation)
+        conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         _write_pipeline_budget_reservations(conn, key, active)
         revision = _advance_pipeline_github_budget_revision(conn, scope)
         conn.execute(
@@ -6576,5 +6777,9 @@ def list_workflow_events(workflow_id: str, after_seq: int = 0,
         return [_row_to_workflow_event(row) for row in rows]
 
 
-# Auto-init on import
-init_db()
+# Preserve normal startup. If a passive observer imported us first, initialize
+# on the first ordinary connection, including for callers sharing the process.
+_deferred_init = DB_OBSERVATION_ONLY.get()
+_deferred_init_lock = threading.Lock()
+if not _deferred_init:
+    init_db()

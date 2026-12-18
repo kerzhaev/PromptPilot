@@ -143,6 +143,14 @@ changed after observing delivery throughput.
 
 ## GitHub budget fairness
 
+The ordinary single-worker OneBase FIX queue checks its required Source before
+launching a provider. It uses the configured `refresh_ahead_seconds` window.
+If the scan needs quota held by another stage, the same task waits for that
+reservation to be released. If the live budget is below the floor, the task
+waits until the quota reset plus the configured grace period. These deferrals
+preserve the occurrence and its retry count. Provider results and publication
+continue through their existing guards.
+
 An aged waiter receives a scheduling opportunity, not an unlimited reservation.
 If its own admission still fails because another running task occupies the
 required GitHub budget, it yields its aging baton for that scope. Its waiter,
@@ -150,6 +158,26 @@ priority and resource floors remain in place; only the fairness age restarts.
 The ordinary retry delay is respected and cheaper eligible delivery work can
 proceed. A future starvation window provides another opportunity. Priority,
 scan-lease and fairness deferrals do not themselves reset the baton.
+
+On the ordinary OneBase MERGE queue, set `execution.merge_confirmation` to
+`"bounded-v1"` to confirm an already checked first base-sync. It requires the
+signed recovery election, its matching checkpoint and fresh Source. The executor
+reserves 116 core and 324 GraphQL points, the configured checker allowance
+(`costs.insights.graphql`), and one `costs.insights` Source refresh. With the
+production Source estimate of 50 core/100 GraphQL/0 search the total is
+166 core/524 GraphQL/0 search, before shared floors. Other shapes require fresh
+admission at the configured ordinary fallback price. Native checks the canonical
+lineage, any permitted documentation conflict resolution, and the reviewed
+source's required checks. A verified branch update hands off the new HEAD to
+integration REVIEW even while its own CI runs or fails. Actual merge still
+requires the current protected checks. A change to Source before the HTTP send
+requires a new election and gate. An uncertain POST keeps a durable fence for that PR and
+HEAD. An idle MERGE turn or an affected fallback may reconcile the existing
+comment with a read-only allowance of 8 core/128 GraphQL/0 search. A verified
+readback clears the fence and wakes REVIEW when the PR is open at the
+recorded HEAD, including when the next MERGE election is already idle. While the
+receipt is missing the scheduler reports the unknown outcome for operator
+inspection and performs only readback. A different signed PR can proceed independently.
 
 ## Item-level human handoffs
 

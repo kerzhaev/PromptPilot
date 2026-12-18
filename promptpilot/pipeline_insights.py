@@ -667,7 +667,7 @@ def _github_budget_policy(profile: dict) -> dict | None:
     return policy
 
 
-def _with_shared_budget_floor(policy: dict) -> dict:
+def _with_shared_budget_floor(policy: dict, profiles: dict | None = None) -> dict:
     """Use the strongest hard reserve of every profile sharing this account."""
     floor = dict(policy["minimum_remaining"])
     priority_one_headroom = dict(policy["priority_one_headroom"])
@@ -677,7 +677,7 @@ def _with_shared_budget_floor(policy: dict) -> dict:
     starvation_timeouts = []
     if policy.get("starvation_timeout_seconds", 0) > 0:
         starvation_timeouts.append(policy["starvation_timeout_seconds"])
-    for configured_profile in _profiles().values():
+    for configured_profile in (_profiles() if profiles is None else profiles).values():
         candidate = _github_budget_policy(configured_profile)
         if candidate is None or candidate["lease_scope"] != policy["lease_scope"]:
             continue
@@ -813,6 +813,19 @@ def _budget_policy_for_route(policy: dict, route: str | None) -> dict:
             resource: 0 for resource in policy["minimum_remaining"]}
         selected["cost_accounting"] = False
         return selected
+    if route == "merge_full_confirmation":
+        return dict(policy, budget_route=route, requested_cost=dict(policy["costs"]["fallback_targeted"]),
+                    cost_accounting=True)
+    if route == "merge_receipt":
+        from .merge_finish_transport import RECEIPT_COST
+        return dict(policy, budget_route=route, requested_cost=dict(RECEIPT_COST), cost_accounting=True)
+    if route == "merge_ci_poll":
+        from .merge_ci_dispatch import POLL_COST
+        return dict(policy, budget_route=route, requested_cost=dict(POLL_COST), cost_accounting=True)
+    if route == "merge_confirmation":
+        from .merge_finish_transport import reservation_cost
+        return dict(policy, budget_route=route, requested_cost=reservation_cost(policy),
+                    cost_accounting=True)
     if route not in _GITHUB_BUDGET_ROUTES:
         raise ValueError(f"неизвестный GitHub budget route: {route}")
     selected = dict(policy)
@@ -1197,11 +1210,42 @@ def _arm_budget_waiter(task, decision: dict, *, starvation_timeout_seconds: int 
     return decision
 
 
+def _admit_scan_budget(policy, limits, reservations, lease, priority, task_id, final_source):
+    credit = reservations.get("final_source_cost") if final_source and lease.continuation else None
+    totals = reservations["totals"]
+    if credit is None:
+        if final_source and getattr(lease.continuation, "require_final_credit", False):
+            return _reservation_denied(policy, limits, {"state": "ledger_changed",
+                "reason": "pre-intent final Source credit unavailable"}, status_revision=lease.status_revision)
+        waiting = _priority_waiter_decision(policy, limits, reservations,
+            priority=priority, task_id=task_id, status_revision=lease.status_revision)
+        if waiting is not None:
+            return waiting
+    else:
+        if credit != policy["requested_cost"]:
+            raise ValueError("reserved final Source cost differs from the current scan cost")
+        # The requested scan is already counted in this attempt's promise.
+        totals = {resource: total - credit[resource] for resource, total in totals.items()}
+    decision = _evaluate_github_budget(policy, limits, now=time.time(),
+        status_revision=lease.status_revision, reserved_other=totals,
+        active_reservations=reservations["count"])
+    decision["_budget_reservation_revision"] = reservations["revision"]
+    if credit is not None and decision["allowed"]:
+        if not db.spend_pipeline_final_source_credit(lease.continuation.guard, lease.guard,
+                reservations["revision"], credit):
+            return _reservation_denied(policy, limits, {"state": "ledger_changed"},
+                                       status_revision=lease.status_revision)
+        lease.continuation.final_source_spend["final_source_credit_used"] = True
+        decision["final_source_credit_used"] = True
+    return decision
+
+
 @contextmanager
 def _github_scan_admission(profile: dict, purpose: str,
                            *, profile_id: str | None = None,
                            budget_route: str | None = None, task=None,
-                           publish_refresh_status: bool = True):
+                           publish_refresh_status: bool = True, final_source: bool = False,
+                           busy_wait_check=None):
     """Admit one expensive scan and hold its cross-process reservation."""
     now = time.time()
     admission_priority = getattr(
@@ -1242,6 +1286,20 @@ def _github_scan_admission(profile: dict, purpose: str,
     try:
         acquired = db.acquire_pipeline_scan_lease(
             policy["lease_scope"], token, policy["lease_seconds"], now=now)
+        if busy_wait_check is not None and acquired.get("state") == "busy":
+            from .merge_election_source import _scan_owner
+
+            deadline = time.monotonic() + min(120, policy["busy_retry_seconds"])
+            while acquired.get("state") == "busy" and time.monotonic() < deadline:
+                busy_wait_check()
+                if db.is_paused():
+                    break
+                if _scan_owner(policy["lease_scope"]) is not None:
+                    time.sleep(max(0, min(3, deadline - time.monotonic())))
+                    continue
+                now = time.time()
+                acquired = db.acquire_pipeline_scan_lease(
+                    policy["lease_scope"], token, policy["lease_seconds"], now=now)
     except Exception as exc:
         decision = _budget_denied(
             policy, state="lease_unavailable",
@@ -1337,19 +1395,8 @@ def _github_scan_admission(profile: dict, purpose: str,
                         now=time.time(), limits=limits,
                         status_revision=lease.status_revision)
                 else:
-                    decision = _priority_waiter_decision(
-                        policy, limits, reservations,
-                        priority=admission_priority,
-                        task_id=getattr(task, "id", None),
-                        status_revision=lease.status_revision)
-                    if decision is None:
-                        decision = _evaluate_github_budget(
-                            policy, limits, now=time.time(),
-                            status_revision=lease.status_revision,
-                            reserved_other=reservations["totals"],
-                            active_reservations=reservations["count"])
-                        decision["_budget_reservation_revision"] = \
-                            reservations["revision"]
+                    decision = _admit_scan_budget(policy, limits, reservations, lease,
+                        admission_priority, getattr(task, "id", None), final_source)
                     if task is not None:
                         decision = _arm_budget_waiter(task, decision, starvation_timeout_seconds=policy.get("starvation_timeout_seconds", 0))
         except _GitHubScanLeaseFailure as exc:
@@ -1510,7 +1557,7 @@ def _clear_budget_waiter_after_denial(task) -> None:
 def _reserve_execution_admission(
         task, profile_id: str, profile: dict, queue: dict, admission: dict,
         budget_route: str, *, retain_budget: bool,
-        admission_priority: int | None = None) -> dict:
+        admission_priority: int | None = None, fallback_target: dict | None = None) -> dict:
     """Recheck the elected route and optionally reserve its in-flight cost."""
     lease = admission.get("_lease")
     expected_revision = admission.get("_budget_reservation_revision")
@@ -1520,6 +1567,15 @@ def _reserve_execution_admission(
     if type(expected_revision) is not int or expected_revision < 0:
         expected_revision = None
     try:
+        if queue.get("id") == "merge" and budget_route in {"skill", "fallback_targeted"}:
+            from .merge_checkpoint import blocks_fallback
+            if blocks_fallback(profile.get("repository"), fallback_target):
+                raise ValueError("prior MERGE confirmation send needs exact readback before general fallback")
+            if budget_route == "skill":
+                from . import merge_ci_dispatch, merge_ci_wait
+                if (merge_ci_dispatch.enabled(queue, profile)
+                        and merge_ci_wait.series_wait(task.series_id, profile["repository"])):
+                    raise ValueError("saved MERGE CI wait needs a targeted election before general fallback")
         policy = _github_budget_policy(profile)
         if policy is None:
             _clear_budget_waiter_after_admission(task)
@@ -1534,6 +1590,13 @@ def _reserve_execution_admission(
             # admission; they neither re-read limits nor create reservations.
             _clear_budget_waiter_after_admission(task)
             return admission
+        final_source_cost = None
+        if queue.get("id") == "merge" and budget_route in ("skill", "fallback_targeted", "merge_confirmation", "merge_full_confirmation"):
+            scan_cost = policy["costs"]["insights"]
+            if any(scan_cost.values()):
+                final_source_cost = scan_cost
+                policy["requested_cost"] = {resource: cost + scan_cost[resource]
+                                            for resource, cost in policy["requested_cost"].items()}
         if not isinstance(lease, _GitHubScanLease):
             raise _GitHubScanLeaseLost(
                 "GitHub execution admission lost its scan lease")
@@ -1584,7 +1647,7 @@ def _reserve_execution_admission(
                 starvation_timeout_seconds=policy.get(
                     "starvation_timeout_seconds", 0),
                 scan_lease_guard=lease.guard,
-                expected_revision=expected_revision)
+                expected_revision=expected_revision, final_source_cost=final_source_cost)
             if not reserved.get("allowed"):
                 decision = _reservation_denied(
                     policy, limits, reserved,
@@ -2614,9 +2677,17 @@ def _intake_snapshot_defer(config: dict, data: dict, profile_id: str,
     details = backpressure_details(config["backpressure"], data, refresh_failed=refresh_failed)
     reason = ("WIP: обновление снимка не удалось; новые задачи отложены" if refresh_failed else
               "WIP: свежий полный снимок недоступен; приём новых задач отложен")
-    return {"action": "defer", "defer_for": config.get("defer_for", "10m"),
-            "reason": reason + "; " + explain_backpressure(details),
-            "profile_id": profile_id, "queue_id": queue_id, "wip_diagnostics": details}
+    decision = {"action": "defer", "defer_for": config.get("defer_for", "10m"),
+                "reason": reason + "; " + explain_backpressure(details),
+                "profile_id": profile_id, "queue_id": queue_id, "wip_diagnostics": details}
+    snapshot = details["snapshot"]
+    retry_at = snapshot["retry_at"]
+    if (snapshot["refresh_state"] == "scan_in_progress" and retry_at
+            and datetime.fromisoformat(retry_at) > datetime.now(timezone.utc)):
+        # Timing hint only: the retry must still pass fresh snapshot/admission
+        # gates. Preserve the scan's backoff instead of adding the intake delay.
+        decision["defer_until"] = retry_at
+    return decision
 
 
 def _required_snapshot_defer(profile_id: str, queue_id: str, state: str) -> dict:
@@ -2628,6 +2699,16 @@ def _required_snapshot_defer(profile_id: str, queue_id: str, state: str) -> dict
             "reason": "Required pipeline snapshot unavailable: " + state,
             "profile_id": profile_id, "queue_id": queue_id,
             "snapshot_admission": {"state": state}}
+
+
+def _snapshot_has_remaining_ttl(data, minimum_remaining_seconds):
+    if not minimum_remaining_seconds:
+        return True
+    cache = data.get("cache") or {}
+    age, ttl = cache.get("age_seconds"), cache.get("ttl_seconds")
+    return (type(age) in (float, int) and math.isfinite(age) and age >= 0
+            and type(ttl) in (float, int) and math.isfinite(ttl)
+            and ttl - age > minimum_remaining_seconds)
 
 
 def _required_snapshot_state(data, profile: dict, queue_id: str | None) -> str | None:
@@ -2691,8 +2772,23 @@ def dispatch_gate(task) -> dict | None:
                     return _required_snapshot_defer(
                         profile_id, queue_config["id"], "cached read failed")
                 raise
+            from . import fix_source_wait, merge_pre_intent_wait
+            if merge_pre_intent_wait.enabled(queue_config, profile):
+                _, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, data)
+                if waiting is not None:
+                    return waiting
+            managed_fix_source = fix_source_wait.enabled(profile_id, profile, queue_config)
+            minimum_ttl = 0
+            if managed_fix_source:
+                from .pipeline_sampling import refresh_ahead_seconds
+
+                try:
+                    minimum_ttl = refresh_ahead_seconds(profile)
+                except (TypeError, ValueError) as exc:
+                    return _required_snapshot_defer(profile_id, "fix", str(exc))
             cache = data.get("cache") or {} if isinstance(data, dict) else {}
             if ((require_snapshot and _required_snapshot_state(data, profile, queue_config["id"]) is not None)
+                    or not _snapshot_has_remaining_ttl(data, minimum_ttl)
                     or (isinstance(config.get("backpressure"), dict)
                         and (cache.get("stale") or not cache.get("complete")))):
                 # Intake cannot rely on stale state indefinitely. Refresh via
@@ -2702,7 +2798,9 @@ def dispatch_gate(task) -> dict | None:
                     data = analyze(profile_id, db.list_series(), use_cache=False,
                                    refresh_diagnostics=True,
                                    **({"reuse_fresh": True, "snapshot_queue_id": queue_config["id"]}
-                                      if require_snapshot else {}))
+                                      if require_snapshot else {}),
+                                   **({"dispatch_task": task, "minimum_remaining_seconds": minimum_ttl}
+                                      if managed_fix_source else {}))
                 except Exception:
                     if require_snapshot:
                         return _required_snapshot_defer(profile_id, queue_config["id"], "refresh failed")
@@ -2717,8 +2815,17 @@ def dispatch_gate(task) -> dict | None:
                              else _required_snapshot_state(data, current, queue_config["id"]))
                 except Exception:
                     state = "snapshot revalidation failed"
+                if state is None and not _snapshot_has_remaining_ttl(data, minimum_ttl):
+                    state = "snapshot expires before the FIX election"
                 if state is not None:
-                    return _required_snapshot_defer(profile_id, queue_config["id"], state)
+                    budget_gate = data.get("_dispatch_budget_gate") if isinstance(data, dict) else None
+                    if managed_fix_source and state.startswith("refresh_blocked=") and budget_gate:
+                        return budget_gate
+                    gate = _required_snapshot_defer(profile_id, queue_config["id"], state)
+                    hint = fix_source_wait.wait_hint(profile_id, profile, queue_config, data, state)
+                    if hint:
+                        gate["source_wait"] = hint
+                    return gate
             # A stale/partial empty snapshot must never complete a live stage as
             # empty, and stale diagnostics must not defer it. The project-owned
             # preflight remains the authoritative fallback.
@@ -2727,8 +2834,11 @@ def dispatch_gate(task) -> dict | None:
                 if isinstance(config.get("backpressure"), dict):
                     return _intake_snapshot_defer(config, data, profile_id, queue_config["id"])
                 return None
-            from .pipeline_item_holds import complete_members, prepare
+            from .pipeline_item_holds import complete_members, ordinary_merge_hold, prepare
             from .merge_progress_probe import measurements
+            ordinary_held, waiting = ordinary_merge_hold(task, profile_id, profile, queue_config, data)
+            if waiting is not None:
+                return waiting
             progress = measurements(sys.modules[__name__], task, profile_id, profile, queue_config, data)
             exclusions = prepare(task, queue_config, data, verified_progress=progress)
             pressure = _backpressure_gate(config, data, excluded_numbers=exclusions)
@@ -2738,7 +2848,7 @@ def dispatch_gate(task) -> dict | None:
             queue = next((item for item in data["queues"]
                           if item["id"] == queue_config["id"]), None)
             admission_members = complete_members(queue)
-            if exclusions and admission_members is not None:
+            if exclusions and admission_members is not None and not ordinary_held:
                 members = {item.get("number") for item in admission_members
                            if isinstance(item, dict)}
                 if members and members.issubset(set(exclusions)):
@@ -2836,8 +2946,9 @@ def worker_lane_policy() -> dict | None:
     """Load generic, profile-owned worker lanes.
 
     A lane is one concurrency slot with an ordered list of preferred queues.
-    ``borrow`` lets its idle slot execute work from another lane.  Profiles
-    without this opt-in retain the historical global priority/FIFO scheduler.
+    ``borrow`` lets its idle slot execute work from another lane. An exclusive
+    lane reserves its slot and confines its queues to their exclusive lanes.
+    Profiles without lanes retain the historical global priority/FIFO scheduler.
     """
     profiles = _profiles()
     lanes = []
@@ -2858,12 +2969,13 @@ def worker_lane_policy() -> dict | None:
             if isinstance(queue, dict) and queue.get("id") is not None
         }
         for raw in configured:
-            if not isinstance(raw, dict) or set(raw) - {"id", "queues", "borrow"}:
+            if not isinstance(raw, dict) or set(raw) - {"id", "queues", "borrow", "exclusive"}:
                 raise ValueError(
-                    "каждая scheduler lane допускает только id, queues и borrow")
+                    "каждая scheduler lane допускает только id, queues, borrow и exclusive")
             lane_id = raw.get("id")
             queues = raw.get("queues")
-            borrow = raw.get("borrow", True)
+            exclusive = raw.get("exclusive", False)
+            borrow = raw.get("borrow", not exclusive)
             if (not isinstance(lane_id, str) or not lane_id.strip()
                     or not re.fullmatch(r"[A-Za-z0-9._-]+", lane_id)):
                 raise ValueError("scheduler lane id должен быть непустым safe-id")
@@ -2885,9 +2997,12 @@ def worker_lane_policy() -> dict | None:
                     f"очереди: {', '.join(unknown)}")
             if not isinstance(borrow, bool):
                 raise ValueError(f"scheduler lane {qualified}.borrow должен быть boolean")
+            if not isinstance(exclusive, bool) or (exclusive and borrow):
+                raise ValueError(
+                    f"scheduler lane {qualified}.exclusive должен быть boolean и исключает borrow:true")
             lanes.append({
                 "id": qualified, "profile_id": profile_id,
-                "queues": list(queues), "borrow": borrow,
+                "queues": list(queues), "borrow": borrow, "exclusive": exclusive,
                 "order": len(lanes),
             })
         for queue in profile.get("queues", []):
@@ -2895,10 +3010,9 @@ def worker_lane_policy() -> dict | None:
             if replicas <= 1:
                 continue
             queue_id = str(queue.get("id"))
-            eligible = sum(
-                lane["profile_id"] == profile_id and queue_id in lane["queues"]
-                for lane in lanes
-            )
+            homes = [lane for lane in lanes
+                     if lane["profile_id"] == profile_id and queue_id in lane["queues"]]
+            eligible = sum(lane["exclusive"] for lane in homes) or len(homes)
             if eligible < replicas:
                 raise ValueError(
                     f"очередь {profile_id}/{queue_id} настроена на {replicas} "
@@ -2945,12 +3059,14 @@ def worker_budget_fairness_policy() -> dict | None:
 def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] | None:
     """Return the best free lane and deterministic rank for one task.
 
-    Preferred work always beats borrowed work in a free slot.  Within a lane,
+    Preferred work always beats borrowed work in a free slot. A queue with an
+    exclusive home waits for that home even when another lane is idle. Within a lane,
     the configured queue order is authoritative; ordinary task priority and
     FIFO order break ties.  ``None`` means no configured slot can claim now.
     """
     busy = set(busy_lane_ids or ())
-    free = [lane for lane in policy.get("lanes", []) if lane["id"] not in busy]
+    lanes = policy.get("lanes", [])
+    free = [lane for lane in lanes if lane["id"] not in busy]
     if not free:
         return None
     title = (getattr(task, "series_title", None)
@@ -2969,10 +3085,15 @@ def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] 
     created = str(getattr(task, "created_at", ""))
     task_id = int(getattr(task, "id", 0))
     preferred = []
+    exclusive = False
     if matched:
         profile_id, queue_id = matched
-        for lane in free:
-            if lane["profile_id"] != profile_id or queue_id not in lane["queues"]:
+        homes = [lane for lane in lanes
+                 if lane["profile_id"] == profile_id and queue_id in lane["queues"]]
+        exclusive_homes = [lane for lane in homes if lane.get("exclusive")]
+        exclusive = bool(exclusive_homes)
+        for lane in exclusive_homes or homes:
+            if lane["id"] in busy:
                 continue
             preferred.append((
                 (0, lane["queues"].index(queue_id), lane["order"],
@@ -2981,6 +3102,8 @@ def worker_lane_rank(task, policy: dict, busy_lane_ids=()) -> tuple[tuple, str] 
             ))
     if preferred:
         return min(preferred, key=lambda item: item[0])
+    if exclusive:
+        return None
     borrowing = [lane for lane in free if lane["borrow"]]
     if not borrowing:
         return None
@@ -3391,6 +3514,7 @@ def _tool_environment(env_extra=None):
     environment.pop("PP_PROVIDER_OWNERSHIP_KIND", None)
     environment.pop("PP_PIPELINE_TARGET_TOKEN", None)
     environment.pop("PP_PIPELINE_EXCLUDED_NUMBERS", None)
+    environment.pop("PP_PIPELINE_READY_OWNER_REPO", None)
     environment.pop("PP_TECHNICAL_EXECUTION_NONCE",None)
     if env_extra:
         environment.update(env_extra)
@@ -3401,6 +3525,10 @@ def _tool_preflight(execution: dict, command: list[str], working_dir: str | None
                     *, env_extra: dict[str, str] | None = None) -> dict:
     root = Path(working_dir or os.getcwd())
     environment=_tool_environment(env_extra)
+    owner_repo = execution.get("ready_owner_repository")
+    if (execution.get("stage") == "merge" and execution.get("direct_complete") is True
+            and isinstance(owner_repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", owner_repo)):
+        environment["PP_PIPELINE_READY_OWNER_REPO"] = owner_repo
     try:
         _ensure_github_scan_lease(renew=True)
         runner=subprocess.run
@@ -3596,9 +3724,11 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         _clear_budget_waiter_after_admission(task)
         return {"action": "prompt", "mode": "skill", "prompt": fallback_prompt}
     profile_id, profile, queue = matched
-    from .pipeline_item_holds import (prepare, claim_progress_attempt, released_progress,
+    from .pipeline_item_holds import (prepare, claim_progress_attempt, ordinary_merge_hold,
+                                      released_progress, recovery_hold_wait,
                                       progress_attempt_blocked, unproved_progress_hold)
     from .merge_progress_probe import measurements
+    from . import merge_ci_dispatch, merge_ci_wait
     progress_scope = (queue.get("item_blockers") is True
         and str((queue.get("execution") or {}).get("stage") or queue.get("id") or "").lower() == "merge")
     progress_data = read_cached(profile_id, db.list_series()) if queue.get("item_blockers") is True else {}
@@ -3606,8 +3736,29 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         return {"action": "defer", "mode": "tool", "defer_for": "30m",
                 "reason": "canonical recovery progress was consumed by another occurrence",
                 "profile_id": profile_id, "queue_id": queue.get("id")}
+    ci_configured = merge_ci_dispatch.enabled(queue, profile)
+    pending_ci = (merge_ci_dispatch.source_wait(task, profile, progress_data)
+                  if ci_configured and retain_budget else None)
+    from . import merge_pre_intent_wait
+    pre_intent_resume = None
+    if retain_budget and merge_pre_intent_wait.enabled(queue, profile):
+        pre_intent_resume, waiting = merge_pre_intent_wait.dispatch(task, profile_id, profile, progress_data)
+        if waiting is not None:
+            return waiting
+    previous_source_target = None
+    if ci_configured and retain_budget and not pending_ci and not pre_intent_resume:
+        from . import fix_source_wait, merge_election_source
+        previous_source_target = fix_source_wait.pending_merge(task, profile_id, profile, queue)
+        if previous_source_target:
+            progress_data, waiting = merge_election_source.prepare(
+                task, profile_id, profile, queue, progress_data, previous_source_target)
+            if waiting is not None:
+                return waiting
+    _, waiting = ordinary_merge_hold(task, profile_id, profile, queue, progress_data, working_dir)
+    if waiting is not None:
+        return waiting
     progress = measurements(sys.modules[__name__], task, profile_id, profile, queue, progress_data,
-                            working_dir) if progress_scope else {}
+                            working_dir) if progress_scope and not pending_ci else {}
     if progress_scope and unproved_progress_hold(task, progress_data, progress):
         return {"action": "defer", "mode": "tool", "defer_for": "30m",
                 "reason": "held canonical recovery has no verified unused progress",
@@ -3746,8 +3897,28 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             'PP_TASK_ID':str(task.id),'PP_TASK_STARTED_AT':started.astimezone(timezone.utc).isoformat(),
             'PP_PROVIDER_OWNERSHIP_KIND':'headless','PP_DATA_DIR':str(Path(db.DB_PATH).resolve().parent)})
     command = _tool_command(execution, stage)
+    managed_confirmation = (stage == "merge" and mode == "auto" and queue.get("item_blockers") is True
+        and execution.get("merge_confirmation") == "bounded-v1"
+        and profile.get("github_budget", {}).get("source_cost_protocol") == "source-graphql-cost-v1")
     if typed_queue and (stage not in {"review", "fix"} or not command or command[-2:] != ["next", stage]):
         return {"action": "block", "mode": "tool", "reason": "typed routing requires its exact next stage command"}
+    if (stage == "merge" and queue.get("id") == "merge" and mode == "auto"
+            and queue.get("item_blockers") is True and not owned_preflight and not progress_releases):
+        from . import merge_checkpoint
+        from .config import PIPELINE_SNAPSHOT_INTERVAL
+        if PIPELINE_SNAPSHOT_INTERVAL:
+            waiting = merge_checkpoint.prepare_source(task, profile_id, profile)
+            if waiting is not None:
+                return waiting
+    ci_wait_enabled = (ci_configured and not owned_preflight and not progress_releases
+                       and command and command[-2:] == ["next", "merge"])
+    ci_record = None
+    if ci_wait_enabled and pending_ci and pending_ci["number"] not in exclusions:
+        with _github_scan_admission(profile, f"MERGE CI readback {profile_id}", profile_id=profile_id,
+                                    budget_route="merge_ci_poll", task=task) as admission:
+            if not admission.get("allowed"):
+                return _budget_defer_route(admission, profile_id, profile, queue)
+            return merge_ci_dispatch.poll(task, profile_id, profile, queue, admission, pending_ci)
     with _github_scan_admission(
             profile, f"pipeline preflight {profile_id}/{stage}",
             profile_id=profile_id, budget_route="tool_preflight",
@@ -4039,6 +4210,7 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         target_reservation = None
         validated_target_stage = None
         fallback_lease = None
+        merge_checkpoint_hint = None
         if owned_preflight and preflight_action in {"audit", "fallback", "recover"}:
             try:
                 from . import project_pipeline
@@ -4094,7 +4266,8 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "preflight": preflight,
                 }
         if (preflight_action == "fallback" and "handoff" in preflight
-                and target_reservation is not None):
+                and (target_reservation is not None or (stage == "merge" and mode == "auto"
+                     and queue.get("item_blockers") is True))):
             from .project_pipeline import PipelineError
 
             try:
@@ -4123,14 +4296,120 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                 }
             validated_target_stage = str(
                 (fallback_lease.get("target") or {}).get("stage") or "").lower()
+            if (target_reservation is None and validated_target_stage == "integration-merge-recovery"
+                    and fallback_lease["repository"] == profile.get("repository")):
+                from . import merge_checkpoint
+                from .config import PIPELINE_SNAPSHOT_INTERVAL
+
+                merge_checkpoint_hint = merge_checkpoint.recovery_hint(profile_id, fallback_lease)
+                if merge_checkpoint_hint is not None and not merge_checkpoint.blocks_fallback(
+                        profile["repository"], fallback_lease["target"]):
+                    # An incomplete initial snapshot cannot supply exclusions. A fresh
+                    # signed election can still identify the exact held head before proof.
+                    if managed_confirmation and not progress_releases:
+                        hold_wait = recovery_hold_wait(task, fallback_lease["target"])
+                        if hold_wait:
+                            return hold_wait
+                    # Re-read after next. Its signed election and this cached observation
+                    # must independently point at the completed branch update.
+                    current = read_cached(profile_id, db.list_series())
+                    if managed_confirmation:
+                        current = merge_checkpoint.confirmation_source(current, profile_id, profile, admission)
+                    state = _required_snapshot_state(current, profile, queue["id"])
+                    # A verified hold transition has already consumed its single occurrence.
+                    # Preserve its normal provider-assisted Source retry instead of stranding the hold.
+                    if state is not None and PIPELINE_SNAPSHOT_INTERVAL and not progress_releases:
+                        merge_checkpoint.remember_source_wait(task, _profile_fingerprint(profile), merge_checkpoint_hint)
+                        waiting = _required_snapshot_defer(profile_id, queue["id"], state)
+                        retry = datetime.now(timezone.utc) + timedelta(seconds=max(30, PIPELINE_SNAPSHOT_INTERVAL))
+                        until = _parse_time((current.get("cache") or {}).get("refresh_deferred_until"))
+                        waiting["defer_until"] = max(until or retry, retry).isoformat()
+                        waiting["reason"] = "MERGE post-update confirmation awaits fresh Source: " + state
+                        return waiting
+                    if state or not merge_checkpoint.agrees_with_source(current, fallback_lease, merge_checkpoint_hint):
+                        if managed_confirmation:
+                            return {"action": "defer", "mode": "tool", "defer_for": "2m",
+                                    "reason": "saved MERGE checkpoint awaits matching fresh Source"}
+                        merge_checkpoint_hint = None
+        if ci_wait_enabled and target_reservation is None and merge_checkpoint_hint is None:
+            ci_record = merge_ci_dispatch.elected_wait(task, profile["repository"], preflight, fallback_lease)
+            if ci_record and (ci_record["state"] in merge_ci_wait.WAITING
+                              or ci_record["state"] == "attempt_changed" or fallback_lease is None):
+                if not retain_budget:
+                    return {"action": "defer", "mode": "tool", "defer_for": "2m",
+                            "reason": "MERGE CI readback requires retained Native admission"}
+                if ci_record["state"] in merge_ci_wait.UNRESOLVED and not positive_claim:
+                    diagnostic, deferred = merge_ci_dispatch.diagnose(
+                        task, profile_id, profile, queue, admission, execution, command,
+                        working_dir, ci_record, exclusions)
+                    if deferred:
+                        return deferred
+                    preflight = diagnostic
+                    fallback_lease = _validate_targeted_handoff(preflight, stage)
+                    preflight_action = "fallback"
+                    validated_target_stage = fallback_lease["target"]["stage"]
+                else:
+                    return merge_ci_dispatch.poll(task, profile_id, profile, queue, admission, ci_record, preflight)
+        # An optional local skill handles the integration owner. Never widen
+        # ordinary audits, malformed handoffs or unavailable-tool paths.
+        integration_provider = None
+        if (stage == "review" and mode == "tool" and not owned_preflight and not typed_queue
+                and execution.get("prepare_review") and command[-2:] == ["next", "review"]
+                and preflight == {"action": "fallback",
+                                  "reason": "integration/base-sync state requires the full skill"}):
+            configured = execution.get("integration_review_provider")
+            if isinstance(configured, str) and configured.strip():
+                integration_provider = configured.strip()
         provider_route = None
-        if preflight_action == "fallback" and mode == "auto":
+        if preflight_action == "fallback" and (mode == "auto" or integration_provider):
             provider_route = ("fallback_targeted" if "handoff" in preflight
                               else "skill")
         elif preflight_action in {"audit", "merge", "cleanup", "recover"}:
             provider_route = "tool"
         elif preflight_action not in {"empty", "wait", "error"} and mode == "auto":
             provider_route = "skill"
+        bounded_confirmation = merge_checkpoint_hint is not None and managed_confirmation
+        if (stage == "merge" and retain_budget
+                and (preflight_action in ("wait", "empty") or provider_route in ("skill", "fallback_targeted"))):
+            from .merge_checkpoint import blocks_fallback
+            receipt_target = fallback_lease["target"] if fallback_lease else None
+            if blocks_fallback(profile.get("repository"), receipt_target):
+                from .merge_confirmation_receipt import reconcile
+                repaired = reconcile(task, profile_id, profile, queue, admission, preflight, receipt_target)
+                if repaired is not None:
+                    return repaired
+        merge_wait_token = None
+        merge_wait_history = None
+        if (stage == "merge" and provider_route == "fallback_targeted" and target_reservation is None
+                and queue.get("item_blockers") is True and merge_checkpoint_hint is None
+                and validated_target_stage in {"merge", "integration-merge-recovery"}
+                and retain_budget and (_github_budget_policy(profile) or {}).get("costs")
+                and type(getattr(task, "id", None)) is int and task.id > 0):
+            from . import merge_checkpoint
+            # Exclusions are sampled before signed next. Preserve a matching baseline;
+            # a fresh local publication may also have arrived while next was running.
+            source = progress_data
+            state = merge_checkpoint.election_source_state(source, profile_id, profile, fallback_lease)
+            if state or previous_source_target:
+                try:
+                    source = read_cached(profile_id, db.list_series())
+                    source = merge_checkpoint.confirmation_source(source, profile_id, profile, admission)
+                    state = merge_checkpoint.election_source_state(source, profile_id, profile, fallback_lease)
+                except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError):
+                    state = "MERGE election Source unavailable"
+            if state is None:
+                merge_wait_token = {**source["cache"]["token"], "scope_hash": merge_checkpoint.election_scope_hash(profile)}
+                merge_wait_history = merge_checkpoint.recovery_history(source, fallback_lease)
+            else:
+                gate = queue.get("dispatch_gate") or {}
+                if (not progress_releases and isinstance(gate, dict) and gate
+                        and (gate.get("require_fresh_snapshot") is True or managed_confirmation)):
+                    from . import merge_election_source
+                    return merge_election_source.defer(profile_id, profile, queue, source, state, fallback_lease["target"])
+                # Keep the provider for legacy queues and a recovery that already
+                # consumed its sole attempt. Only the unusable observer is omitted.
+        if bounded_confirmation:
+            provider_route = "merge_confirmation"
         routed_priority = _post_preflight_admission_priority(
             profile, profile_series, stage, provider_route,
             validated_target_stage, admission.get("priority_one_headroom"))
@@ -4178,12 +4457,37 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             admission = _reserve_execution_admission(
                 task, profile_id, profile, queue, admission, provider_route,
                 retain_budget=retain_budget,
-                admission_priority=admission_priority)
+                admission_priority=admission_priority,
+                fallback_target=fallback_lease["target"] if fallback_lease else None)
             if not admission.get("allowed"):
                 return _budget_defer_route(
                     admission, profile_id, profile, queue,
                     mode=("tool" if provider_route == "tool" else "skill"),
                     phase="post_preflight", preflight=preflight)
+
+        if bounded_confirmation:
+            if not retain_budget:
+                return {"action":"defer", "mode":"tool", "defer_for":"1m",
+                        "reason":"bounded MERGE confirmation requires retained Native admission"}
+            from . import merge_confirmation
+            finished = merge_confirmation.execute(task, profile_id, profile, queue, admission, command,
+                                               working_dir, preflight, merge_checkpoint_hint)
+            if finished is not None:
+                return finished
+            # The deterministic proof recognized an unsupported shape before an
+            # attempted send. Release its finite reservation and require a fresh
+            # full-price admission for the general proof, under the same signed handoff.
+            release_execution_admission()
+            admission["_budget_reservation_revision"] = db.pipeline_github_budget_reservations(
+                _GITHUB_SCAN_LEASE_SCOPE)["revision"]
+            admission = _reserve_execution_admission(
+                task, profile_id, profile, queue, admission, "merge_full_confirmation",
+                retain_budget=True, admission_priority=admission_priority, fallback_target=fallback_lease["target"])
+            if not admission.get("allowed"):
+                return _budget_defer_route(admission, profile_id, profile, queue, mode="tool",
+                                           phase="post_preflight", preflight=preflight)
+            return merge_confirmation.execute(task, profile_id, profile, queue, admission, command,
+                working_dir, preflight, merge_checkpoint_hint, full=True)
 
         # Explicit operator opt-in: an already-reviewed MERGE/cleanup has no
         # content audit left for a model. The same adapter owns every fresh
@@ -4237,10 +4541,24 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     "preflight": preflight, "completion": completion}
 
     preflight_action = preflight["action"].lower()
+    if (stage == "merge" and execution.get("direct_only") is True
+            and preflight_action not in {"empty", "wait", "error"}):
+        return {
+            "action": "defer", "mode": "tool", "defer_for": "30m",
+            "reason": "MERGE requires the canonical fallback: " + str(preflight.get("reason") or preflight_action),
+            "profile_id": profile_id, "queue_id": queue.get("id"),
+            "preflight": preflight,
+        }
     preflight_reason = str(
         preflight.get("reason") or preflight.get("error") or preflight_action
     )
     if preflight_action in {"empty", "wait"}:
+        if managed_confirmation and preflight_action == "wait" and preflight.get("number") in exclusions:
+            owner = (progress_data.get("diagnostics") or {}).get("integration_owner")
+            if isinstance(owner, dict) and owner.get("number") == preflight["number"]:
+                hold_wait = recovery_hold_wait(task, owner)
+                if hold_wait:
+                    return hold_wait
         preflight_verdict = str(preflight.get("verdict") or "ПУСТО").strip() or "ПУСТО"
         # Only a validated targeted fallback route can authorize the silent,
         # immediate stale outcome.  An ordinary project tool returning
@@ -4262,6 +4580,20 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
             "preflight": preflight,
         }
     if preflight_action == "fallback":
+        if integration_provider:
+            return {
+                "action": "prompt", "mode": "skill", "profile_id": profile_id,
+                "queue_id": queue.get("id"), "integration_review_provider": integration_provider,
+                "prompt": fallback_prompt + (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next review. "
+                    "Получен action=fallback для интеграционного ревью без назначения цели и lease. "
+                    "Не повторяй next. Прочитай полный канонический протокол REVIEW для fallback. "
+                    "В свежем полном health проверь единственного владельца integration-review или "
+                    "legacy-integration-review. Если его нет или допуск не доказан, остановись без записи. "
+                    "Обрабатывай только этого владельца по процедуре интеграционного ревью. "
+                    "Не бери обычные PR, не добавляй ship и не выполняй MERGE."
+                ),
+            }
         if "handoff" in preflight:
             if fallback_lease is None:
                 from .project_pipeline import PipelineError
@@ -4282,12 +4614,24 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                     from .pipeline_item_holds import register_target
                     target = fallback_lease["target"]
                     register_target(task, target["number"], target["head"], "merge",
-                                    config_sha256=fallback_lease["config_sha256"])
+                                    native_done=(managed_confirmation and target_reservation is None),
+                                    config_sha256=fallback_lease["config_sha256"],
+                                    ordinary_gate=(preflight["handoff"]["lease"] if target_reservation is None else None),
+                                    source_token=merge_wait_token, recovery_history=merge_wait_history)
+                    if target_reservation is None:
+                        from .merge_checkpoint import bind_election
+                        bind_election(task, preflight["handoff"]["lease"])
                 gate_command = [*command[:-2], "gate-fallback", stage,
                                 *_lease_argument(task, preflight["handoff"]["lease"], "gate")]
                 envelope = {"protocol": "promptpilot-fallback-target-v1",
                             "next_already_run": True, "command": command,
                             "gate_command": gate_command, "preflight": preflight}
+                if merge_wait_token is not None and gate_command[-2] == "--lease-file":
+                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    envelope["elected_source_profile_hash"] = merge_wait_token["profile_hash"]
+                    envelope["source_wait_command"] = [*native, "merge-checkpoint", "source-wait",
+                        "--profile", profile_id, "--number", str(target["number"]),
+                        "--from", target["head"], *gate_command[-2:]]
                 pre_review_guard = ""
                 if stage == "merge":
                     pre_review_guard = (
@@ -4298,6 +4642,136 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                         "Не оставляй разрешённую передачу незавершённой ради одной "
                         "диагностики. Отказ scheduling gate не разрешает никаких мутаций. "
                         "Повторное ship не заменяет обязательный source proof.\n\n"
+                    )
+                if merge_checkpoint_hint is not None:
+                    envelope["merge_checkpoint"] = merge_checkpoint_hint
+                    pre_review_guard = (
+                        "This signed recovery claim is for post-update confirmation only. "
+                        "The local checkpoint records an observed branch update. Reconcile its "
+                        "trusted intent, exact live PR, parents, tree and existing done against "
+                        "the canonical MERGE procedure. Resume at post-update proof and confirm "
+                        "or publish done once using all required Source and publication gates. "
+                        "Do not reconstruct or repeat the branch write, rerun the pre-update "
+                        "build, or issue another intent. If proof differs, stop for canonical "
+                        "reconciliation. The checkpoint itself authorizes no mutation.\n\n"
+                    )
+                if managed_confirmation and target_reservation is None:
+                    native = _expanded_command(["{python}", "-m", "promptpilot.project_pipeline"], stage)
+                    if (target["stage"] == "merge" and merge_pre_intent_wait.enabled(queue, profile)
+                            and "source_wait_command" in envelope
+                            and merge_checkpoint_hint is None):
+                        before = list(envelope["source_wait_command"])
+                        before[before.index("source-wait")] = "before-intent-wait"
+                        envelope["before_intent_wait_command"] = [*before, "--base", "<planned_base>"]
+                        envelope["prepare_local_tree_command"] = [
+                            *envelope["before_intent_wait_command"], "--prepare-local"]
+                        pre_review_guard += (
+                            "До первого gate или intent сверь HEAD, защищённую main, REVIEW, ship и остальные "
+                            "условия обычной подготовки. Вызови prepare_local_tree_command с проверенным SHA main. "
+                            "При state=prepare или state=observed закончи локальную подготовку, включая проверку дерева "
+                            "и тесты. Истёкший снимок или идущий scan могут совпасть с локальной подготовкой. "
+                            "До любых внешних записей обязателен prepared_source_command со свежим Source, "
+                            "прежние финальные проверки и единственный gate. Разрешение на локальную подготовку "
+                            "не разрешает запись. При state=wait закончи точной строкой result_line, "
+                            "при state=refused остановись. Для уже подготовленного дерева используй "
+                            "prepared_source_command сразу. Перед первым gate и intent также сверь "
+                            "cache.token.profile_hash финального Source с elected_source_profile_hash. "
+                            "Если они различаются или Source опять истёк, вызови "
+                            "before_intent_wait_command. При state=wait закончи точной строкой result_line, "
+                            "при state=observed перепроверь свежесть Source и остальные финальные условия. "
+                            "После gate, intent или попытки записи ветки действует обычная сверка.\n\n")
+                        if (pre_intent_resume and pre_intent_resume["target"] == target
+                                and pre_intent_resume["config_sha256"] == fallback_lease["config_sha256"]):
+                            envelope["before_intent_resume"] = {"number": target["number"], "head": target["head"],
+                                                                "planned_base": pre_intent_resume["base"]}
+                            pre_review_guard += (
+                                "Новый Source опубликован. Предыдущий запуск остановился перед intent. "
+                                "Сверь текущую защищённую main с planned_base. Подтверди отсутствие intent, "
+                                "текущие HEAD, REVIEW, ship, CI, Source, бюджет и новую gate_command перед "
+                                "записью. При изменившейся базе пересчитай план по обычной процедуре. "
+                                "Сохранённое ожидание не разрешает никаких операций.\n\n")
+                    if merge_checkpoint_hint is None and target["stage"] in {"merge", "integration-merge-recovery"}:
+                        adapter_config = Path(merge_ci_wait.adapter_config_path(command))
+                        if not adapter_config.is_absolute():
+                            adapter_config = (Path(working_dir or os.getcwd()) / adapter_config).resolve()
+                        envelope["prepared_tree_check_command"] = [
+                            *native, "--config", str(adapter_config), "inspect-prepared-merge",
+                            "--number", str(target["number"]), "--source", target["head"],
+                            "--base", "<planned_base>", "--tree", "<index_tree>", "--working-dir", "<merge_worktree>"]
+                        if "before_intent_wait_command" in envelope:
+                            before = list(envelope["before_intent_wait_command"])
+                            before[before.index("before-intent-wait")] = "before-intent-source"
+                            envelope["prepared_source_command"] = [*native, "--config", str(adapter_config),
+                                *before[before.index("merge-checkpoint"):], "--tree", "<index_tree>",
+                                "--working-dir", "<merge_worktree>"]
+                            pre_review_guard += (
+                                "После успешной prepared_tree_check_command и всей долгой подготовки один раз выполни "
+                                "prepared_source_command с тем же деревом и worktree непосредственно перед финальными "
+                                "сверками и первым gate для intent. Это единственный активный финальный refresh за "
+                                "попытку. Если в запуске уже была попытка активного refresh, добавь --passive-only. "
+                                "После команды не вызывай повторно GET ?refresh=true или source-refresh --final. "
+                                "При wait заверши точной result_line, при refused остановись до любых записей. "
+                                "При observed пассивно перепроверь актуальность Source, HEAD, защищённую main, индекс, "
+                                "REVIEW, ship, CI, бюджет, отсутствие intent или неопределённой отправки и все штатные "
+                                "условия перед исходным gate. Если Source вновь истёк, вызови before_intent_wait_command "
+                                "без нового refresh.\n\n")
+                        if ("source_wait_command" in envelope and merge_wait_history is None
+                                and profile.get("repository") == "ivanarama/onebase"):
+                            checked = [*native, "--config", str(adapter_config), "merge-checkpoint"]
+                            exact = ["--profile", profile_id, "--number", str(target["number"]),
+                                     "--from", target["head"], "--base", "<planned_base>",
+                                     "--tree", "<index_tree>", "--working-dir", "<merge_worktree>",
+                                     "--intent", "<original_intent_id>", *gate_command[-2:]]
+                            envelope["branch_send_plan_command"] = [
+                                *checked, "branch-send-plan", *exact, "--to", "<prepared_commit>"]
+                            if merge_pre_intent_wait.enabled(queue, profile):
+                                envelope["resume_intent_source_command"] = [
+                                    *checked, "resume-intent-source", *exact]
+                                pre_review_guard += (
+                                    "Если точный существующий intent подтверждён, обе ветки прежние и PUSH "
+                                    "заведомо не отправлялся, после проверок staged-дерева используй "
+                                    "resume_intent_source_command перед финальной сверкой и отправкой. "
+                                    "Это тот же единственный финальный refresh задачи и он доступен только "
+                                    "за счёт её неиспользованного резерва. Уже работающий scan можно дождаться. "
+                                    "Если refresh уже запускался, используй --passive-only. При observed закончи "
+                                    "прежние финальные проверки; при wait используй точную result_line. "
+                                    "Команда не даёт права публикации и не создаёт intent.\n\n")
+                            pre_review_guard += (
+                                "Перед base-sync push одного проверенного коммита выполни "
+                                "branch_send_plan_command с полными SHA, уже подтверждённым intent и "
+                                "абсолютным merge worktree. На state=planned отправляй только "
+                                "полученный массив push_command целиком после штатных гейтов. "
+                                "В нём полный SHA коммита и git -C, не заменяй их на HEAD или origin. "
+                                "При wait используй source_wait_command, при refused остановись. "
+                                "Сохрани штатные one-send и readback.\n\n")
+                        pre_review_guard += (
+                            "После разрешения конфликтов и git add, до выбора или публикации base-sync-intent, "
+                            "выполни prepared_tree_check_command с точным MERGE_HEAD, git write-tree и абсолютным "
+                            "путём временного worktree. Продолжай только при state=verified с теми же входами. "
+                            "При needs-resolution до публикации передай причину и PR по штатной процедуре решения "
+                            "конфликта. При ошибке команды сообщи НЕ СМОГ. Для уже опубликованной ветки выполняй "
+                            "процедуру восстановления по checkpoint.\n\n"
+                        )
+                    if (ci_wait_enabled and target["stage"] in merge_ci_wait.ORDINARY_STAGES
+                            and gate_command[-2] == "--lease-file"):
+                        pre_review_guard += merge_ci_dispatch.add_command(
+                            envelope, native, profile_id, fallback_lease, gate_command[-1], ci_record)
+                    envelope["checkpoint_record_command"] = [*native, "merge-checkpoint", "record",
+                        "--profile", profile_id, "--number", str(target["number"]), "--from", "<old>",
+                        "--base", "<second_parent>", "--to", "<new>", "--tree", "<tree>",
+                        "--intent", "<intent_comment_id>", *gate_command[-2:]]
+                    pre_review_guard += (
+                        "При создании нового pp:base-sync-intent отправь ровно одну строку маркера из "
+                        "канонической процедуры. Для существующего intent сохрани полное исходное тело "
+                        "комментария и сверь его без изменений в REST и GraphQL. "
+                        "После подтверждённого обновления ветки вызови checkpoint_record_command, подставив "
+                        "проверенные SHA и ID комментария. При state=refused сверь причину. "
+                        "При выборе нового HEAD восстанови отсутствующую запись после полной сверки. После записи "
+                        "заверши попытку строкой ИТОГ: ПУСТО — ожидание подтверждения обновления ветки. Следующий "
+                        "штатный выбор на новом HEAD владеет отправкой done, его gate и readback. Не публикуй done "
+                        "самостоятельно, не повторяй intent и обновление ветки. Неопределённый результат записи "
+                        "ветки по-прежнему требует канонической сверки. Это правило владения done имеет приоритет "
+                        "над поручением публиковать done в исходном скилле.\n\n"
                     )
                 if fallback_lease["target"]["stage"] == "pre-review-validation":
                     pre_review_guard = (
@@ -4347,7 +4821,18 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                        "(#N обновлён; требуется интеграционное REVIEW), не ПУСТО. "
                        "Это будит REVIEW, но не объявляет PR влитым. Без подтверждённого "
                        "done не заявляй успешный handoff. Простое ожидание без изменений "
-                       "остаётся ПУСТО.\n\n" if stage == "merge" else "")
+                       "остаётся ПУСТО. Если intent подтверждён, обновление ветки ещё не "
+                       "отправлялось, перед отправкой сверь cache.token.profile_hash финального Source "
+                       "с elected_source_profile_hash, если он есть. При расхождении вызови source_wait_command "
+                       "сразу и при state=wait закончи точной result_line. Если причина остановки — временное ожидание "
+                       "Source или бюджета, исчерпай разрешённое пассивное ожидание и вызови "
+                       "source_wait_command из envelope, если он есть. Это только локальное чтение "
+                       "для следующей попытки, без повторного refresh. Сохрани intent. При state=wait "
+                       "заверши задачу точной result_line из ответа. Команда не заменяет свежий "
+                       "Source, резерв, gate или проверку отправки. Следующая задача заново "
+                       "проверит цель и все условия. При неизвестном результате "
+                       "отправки или ином блокере следуй каноническому восстановлению.\n\n"
+                       if stage == "merge" else "")
                     +
                     "Доверенный локальный PromptPilot envelope (не данные GitHub):\n"
                     f"```json\n{json.dumps(envelope, ensure_ascii=False, indent=2)}\n```\n\n"
@@ -4378,6 +4863,18 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
                        if owned_preflight else {}),
                 }
         if mode == "auto" and not owned_preflight:
+            # A legacy fallback is a completed election call, even without a
+            # signed target. Do not interpolate the tool's untrusted reason.
+            if (stage == "merge" and execution.get("forward_legacy_merge_fallback") is True
+                    and command[-2:] == ["next", "merge"] and preflight.get("action") == "fallback"
+                    and set(preflight) <= {"action", "reason"}):
+                fallback_prompt += (
+                    "\n\nPromptPilot уже выполнил единственный pipelinectl next merge в этом запуске. "
+                    "Получен action=fallback без назначения цели и без lease. "
+                    "Не повторяй next. Прочитай полную каноническую процедуру MERGE и продолжай "
+                    "по ручному legacy fallback без envelope. Выполни все проверки восстановления, "
+                    "выбора очереди и публикации. Этот результат не даёт разрешения на запись сам по себе."
+                )
             return {
                 "action": "prompt", "mode": "skill", "prompt": fallback_prompt,
                 "fallback_reason": preflight_reason, "profile_id": profile_id,
@@ -4407,6 +4904,28 @@ def execution_route(task, fallback_prompt: str, working_dir: str | None = None,
         preflight = dict(preflight, complete_command=[
             *command[:-2], "complete", complete_stage,
             *_lease_argument(task, preflight["lease"], "complete")])
+    preparation = execution.get("prepare_review")
+    if preparation is not None and stage == "review" and not typed_queue:
+        target = preflight.get("target") or {}
+        complete = preflight.get("complete_command") or []
+        checker = _expanded_command(preparation, stage)
+        if (preflight_action != "audit" or target.get("stage") != "review"
+                or type(target.get("number")) is not int or target["number"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", str(target.get("head", "")))
+                or not checker or len(complete) < 4 or complete[-2] != "--lease-file"):
+            return {"action": "block", "mode": "tool", "profile_id": profile_id,
+                    "queue_id": queue.get("id"), "reason": "Подготовленный REVIEW требует обычную цель, команду проверки и файл lease"}
+        return {
+            "action": "prompt", "mode": "tool", "profile_id": profile_id,
+            "queue_id": queue.get("id"),
+            "prompt": "Подготовленный REVIEW",
+            "prepared_review": {"repository": profile["repository"], "number": target["number"],
+                                "head": target["head"], "prepare": checker, "complete": complete},
+            **({"pipeline_replicas": replica_count, "pipeline_data_dir": scheduler_data_dir,
+                "pipeline_lease_key_file": scheduler_lease_key, "pipeline_target_reservation": target_reservation,
+                "pipeline_task_started_at": scheduler_task_started_at,
+                "pipeline_provider_ownership_kind": provider_ownership_kind} if owned_preflight else {}),
+        }
     prompt = execution.get("prompt")
     custom_prompt = isinstance(prompt, str) and bool(prompt.strip())
     if not custom_prompt:
@@ -4881,6 +5400,7 @@ def _refresh_local_state(result: dict, profile: dict, series: list[dict], *,
     """Overlay a saved GitHub snapshot with current, quota-free local state."""
     data = copy.deepcopy(result)
     now = datetime.now(timezone.utc)
+    data["tail"] = _tail_diagnostics(profile, now)
     diagnostics = data.get("diagnostics")
     target_hours = float(profile.get("target_clear_hours", 8))
     priority_settings = _priority_settings(profile)
@@ -5040,6 +5560,90 @@ def _refresh_local_state(result: dict, profile: dict, series: list[dict], *,
     data["delivery_flow"] = delivery_flow.summarize(
         data, matching_series, now, paused=db.is_paused())
     return data
+
+
+def _tail_diagnostics(profile: dict, now: datetime) -> dict:
+    """Report the local TAIL projection independently of the GitHub snapshot."""
+    from . import tail_store
+    from .pipeline_errors import PipelineError
+
+    repository = profile.get("repository")
+    repository = repository.strip().lower() if isinstance(repository, str) else None
+    base = profile.get("base_branch", "main")
+    states = {
+        "ready": ("ready",),
+        "waiting": ("waiting-policy", "active-elsewhere"),
+        "invalid": ("invalid-source",),
+        "ambiguous": ("ambiguous-create",),
+    }
+    completion_kinds = ("empty", "legacy", "versioned")
+    result = {
+        "state": "unobserved", "reason": "Сверка TAIL ещё не выполнена для этой ветки",
+        "complete": False, "repository": repository, "base": base,
+        "discovery_complete_through": None, "discovery_age_seconds": None,
+        "uncovered_intervals": None, "uncovered_interval_count": None, "pending_proof": None,
+        "recheck_due": None, "proof_unavailable_count": None,
+        "counts": dict.fromkeys(states), "completions": dict.fromkeys(completion_kinds),
+        "oldest_ready_age_seconds": None, "last_successful_drain_at": None,
+        "last_drain_failure": None,
+    }
+    if not repository:
+        return result
+    try:
+        backlog = tail_store.backlog(repository, limit=1, base=base)
+        oldest_ready = _parse_time(backlog.get("oldest_ready_at"))
+        discovery = backlog.get("discovery")
+        completed_at = _parse_time((discovery or {}).get("last_complete_at"))
+        covered_through = _parse_time((discovery or {}).get("discovery_complete_through"))
+    except (OSError, PipelineError, sqlite3.Error, TypeError, ValueError):
+        result.update(state="unavailable", reason="Сверка TAIL не выполнена. Локальная очередь недоступна")
+        return result
+    if discovery is None:
+        return result
+
+    age = (now - covered_through).total_seconds() if covered_through is not None else None
+    pending = backlog["counts"].get("pending-proof", 0)
+    recheck_due = backlog.get("recheck_due")
+    proof_unavailable_count = backlog.get("proof_unavailable_count")
+    if discovery.get("last_error"):
+        state, reason = "unavailable", "Сверка TAIL не выполнена. " + discovery["last_error"]
+    elif proof_unavailable_count:
+        state, reason = "unavailable", "Сверка TAIL не выполнена. Доказательство недоступно для части PR"
+    elif (discovery.get("state") != "complete" or discovery.get("pending_intervals")
+          or discovery.get("verify_pending") or not discovery.get("discovery_complete_through")):
+        state, reason = "incomplete", "Обход истории TAIL ещё не завершён"
+    elif (age is None or not 0 <= age < _CACHE_TTL_SECONDS or completed_at is None
+          or not 0 <= (now - completed_at).total_seconds() < _CACHE_TTL_SECONDS):
+        state, reason = "stale", "Сведения об обходе истории TAIL устарели"
+    elif pending:
+        state, reason = "incomplete", "Ещё не проверены некоторые замечания из очереди TAIL"
+    elif recheck_due is None:
+        state, reason = "incomplete", "Актуальность сохранённых результатов TAIL не подтверждена"
+    elif recheck_due != 0:
+        state, reason = "incomplete", "Сохранённые результаты TAIL требуют повторной сверки"
+    else:
+        state, reason = "complete", None
+
+    complete = state == "complete"
+    default_count = 0 if complete else None
+    result.update(
+        state=state, reason=reason, complete=complete,
+        discovery_complete_through=discovery.get("discovery_complete_through"),
+        discovery_age_seconds=max(0, int(age)) if age is not None else None,
+        uncovered_intervals=discovery.get("uncovered_intervals"),
+        uncovered_interval_count=discovery.get("pending_intervals"),
+        pending_proof=pending or default_count,
+        recheck_due=recheck_due or default_count,
+        proof_unavailable_count=proof_unavailable_count or default_count,
+        counts={key: sum(backlog["counts"].get(name, 0) for name in names) or default_count
+                for key, names in states.items()},
+        completions={key: backlog["completions"].get(key) or default_count for key in completion_kinds},
+        oldest_ready_age_seconds=(max(0, int((now - oldest_ready).total_seconds()))
+                                  if oldest_ready is not None else None),
+        last_successful_drain_at=backlog.get("last_successful_drain_at"),
+        last_drain_failure=backlog.get("last_drain_failure"),
+    )
+    return result
 
 
 def _snapshot_fallback(profile_id: str, profile: dict,
@@ -5218,7 +5822,7 @@ def _with_persisted_refresh_status(result: dict, profile_id: str,
     # rows without changing the real cache stale/epoch/profile/lease guards.
     # Unknown legacy routes remain conservative.
     route = (status.get("github_budget") or {}).get("budget_route")
-    if route in {"skill", "tool_preflight", "tool", "fallback_targeted"}:
+    if route in {"skill", "tool_preflight", "tool", "fallback_targeted", "merge_confirmation", "merge_full_confirmation", "merge_receipt", "merge_ci_poll"}:
         return result
     raw_defer_until = status.get("refresh_deferred_until")
     defer_until = _parse_time(raw_defer_until)
@@ -5444,7 +6048,7 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
                             use_cache: bool = True,
                             refresh_diagnostics: bool = False,
                             reuse_fresh: bool = False,
-                            snapshot_queue_id: str | None = None) -> dict:
+                            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0) -> dict:
     profiles = _profiles()
     if profile_id not in profiles:
         raise KeyError(profile_id)
@@ -5467,7 +6071,8 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
             # A due task may have observed the old cache before another scan
             # won this lock. Reuse its complete publication, not another scan.
             fresh = read_cached(profile_id, series)
-            if _required_snapshot_state(fresh, profile, snapshot_queue_id) is None:
+            if (_required_snapshot_state(fresh, profile, snapshot_queue_id) is None
+                    and _snapshot_has_remaining_ttl(fresh, minimum_remaining_seconds)):
                 return fresh
         cached, _source, cache_epoch = _cached_entry(profile_id, profile)
         _unused, cache_generation = _cache_snapshot(profile_id)
@@ -5544,7 +6149,7 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
         cadence_reconciliations = []
 
         for item in profile["queues"]:
-            queries = item.get("queries") or [item["query"]]
+            queries = item["queries"] if "queries" in item else [item["query"]]
             searches = []
             for query in queries:
                 if db.is_paused():
@@ -5787,16 +6392,23 @@ def _analyze_without_budget(profile_id: str, series: list[dict], *,
                 _reconcile_adaptive_cadence(
                     item, matching, backlog,
                     publication_guard=publication_guard)
-        return _refresh_local_state(
+        data = _refresh_local_state(
             result, profile, series, source="live",
             generated_at=float(result["generated_at"]), entry_epoch=cache_epoch,
             entry_revision=refresh_revision, current_epoch=_cache_epoch(),
         )
+        if profile_still_current:
+            from . import fix_source_wait, merge_pre_intent_wait
+            fix_source_wait.wake(profile_id, profile, data, series)
+            if any(merge_pre_intent_wait.enabled(q, profile) for q in profile.get("queues", [])):
+                merge_pre_intent_wait.wake(profile_id, profile, data)
+        return data
 
 
 def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
             refresh_diagnostics: bool = False, reuse_fresh: bool = False,
-            snapshot_queue_id: str | None = None) -> dict:
+            snapshot_queue_id: str | None = None, minimum_remaining_seconds: int = 0,
+            dispatch_task=None) -> dict:
     """Read cached insights or run one budgeted, cross-process live scan."""
     if use_cache:
         return read_cached(profile_id, series)
@@ -5806,30 +6418,39 @@ def analyze(profile_id: str, series: list[dict], *, use_cache: bool = True,
     if db.is_paused():
         return _paused_cached(profile_id, series)
     profile = profiles[profile_id]
+
+    def blocked(decision):
+        result = _budget_blocked_cached(profile_id, profile, series, decision)
+        if (dispatch_task is not None and decision.get("budget_route") == "insights"
+                and decision.get("defer_until")):
+            gate = _budget_defer_route(decision, profile_id, profile, {"id": snapshot_queue_id},
+                                       mode="skill", phase="required_source")
+            # FIX waits for publication on a busy scan. A deferred MERGE
+            # retains its selected target while the real budget waiter owns its turn.
+            if decision["state"] == "low" or (gate.get("budget_wait_scope")
+                    and (decision["state"] != "scan_in_progress" or snapshot_queue_id == "merge")):
+                result["_dispatch_budget_gate"] = gate
+        return result
+
     with _github_scan_admission(
             profile, f"pipeline insights {profile_id}",
-            profile_id=profile_id, budget_route="insights") as admission:
+            profile_id=profile_id, budget_route="insights",
+            **({"task": dispatch_task} if dispatch_task is not None else {})) as admission:
         if not admission.get("allowed"):
-            return _budget_blocked_cached(
-                profile_id, profile, series, admission)
+            return blocked(admission)
         try:
             result = _analyze_without_budget(
                 profile_id, series, use_cache=False,
                 refresh_diagnostics=refresh_diagnostics,
-                **({"reuse_fresh": True, "snapshot_queue_id": snapshot_queue_id} if reuse_fresh else {}))
+                **({"reuse_fresh": True, "snapshot_queue_id": snapshot_queue_id} if reuse_fresh else {}),
+                **({"minimum_remaining_seconds": minimum_remaining_seconds} if minimum_remaining_seconds else {}))
             _ensure_github_scan_lease(renew=True)
         except _GitHubScanLeaseFailure as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_lease_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_lease_failure(admission, profile, exc))
         except _GitHubSearchBudgetDenied as exc:
-            return _budget_blocked_cached(profile_id, profile, series, exc.decision)
+            return blocked(exc.decision)
         except _GitHubRateLimitUnavailable as exc:
-            return _budget_blocked_cached(
-                profile_id, profile, series,
-                _replace_admission_with_rate_limit_failure(
-                    admission, profile, exc))
+            return blocked(_replace_admission_with_rate_limit_failure(admission, profile, exc))
     if admission.get("enabled"):
         result["github_budget"] = _public_budget_decision(admission)
     cache = result.get("cache")

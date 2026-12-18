@@ -1179,6 +1179,9 @@ def _maybe_recur(task, failed: bool = False):
                else db.parse_recurrence(recurrence))
     if not next_dt:
         return
+    if series and task.verdict == "ПУСТО":
+        from .merge_ci_wait import defer_time
+        next_dt = min(next_dt, defer_time(task) or next_dt)
     from .models import TaskCreate
     # The current series template owns future instructions. A running
     # occurrence keeps its original prompt for audit, while later occurrences
@@ -1568,6 +1571,23 @@ def _defer_task(task, *args, **kwargs):
     return db.defer_task(task.id, *args, **kwargs)
 
 
+def _defer_pipeline_task(task, gate, next_run):
+    hint = gate.get("source_wait")
+    deferred = _retry_sqlite_busy(
+        lambda: _defer_task(task, next_run, gate["reason"], source_wait=hint, honor_cancel=True,
+                            hard_not_before=gate.get("defer_policy") == "hard_not_before",
+                            budget_wait_scope=gate.get("budget_wait_scope"),
+                            budget_wait_revision=gate.get("budget_wait_revision")),
+        f"отложить pipeline-задачу #{task.id}",
+    )
+    if not deferred and db.is_cancel_requested(task.id):
+        _mark_cancelled(task, "Отменена пользователем до запуска исполнителя")
+    elif deferred and hint:
+        from . import fix_source_wait
+        # Catch a publication which arrived between the refusal and its pending CAS.
+        fix_source_wait.wake_cached(gate["profile_id"])
+
+
 def _mark_cancelled(task, *args, **kwargs):
     kwargs["expected_started_at"] = getattr(task, "started_at", None)
     return db.mark_cancelled(task.id, *args, **kwargs)
@@ -1593,10 +1613,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             if gate["action"] == "defer":
                 next_run = _pipeline_defer_time(gate)
                 if next_run:
-                    _retry_sqlite_busy(
-                        lambda: _defer_task(task, next_run, reason),
-                        f"отложить pipeline-задачу #{task.id}",
-                    )
+                    _defer_pipeline_task(task, gate, next_run)
                     print(f"  -> Deferred without agent: {reason}")
                     return
                 print("  !! invalid pipeline defer time", flush=True)
@@ -1626,6 +1643,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     pipeline_provider_ownership_kind = None
     pipeline_target_token = None
     target_heartbeat = None
+    prepared_review = None
+    integration_provider = None
     if task.series_id:
         try:
             from . import pipeline_insights
@@ -1658,16 +1677,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             reason = route["reason"]
             next_run = _pipeline_defer_time(route)
             if next_run:
-                _retry_sqlite_busy(
-                    lambda: _defer_task(
-                        task, next_run, reason,
-                        hard_not_before=(
-                            route.get("defer_policy") == "hard_not_before"),
-                        budget_wait_scope=route.get("budget_wait_scope"),
-                        budget_wait_revision=route.get("budget_wait_revision"),
-                    ),
-                    f"отложить pipeline-задачу #{task.id}",
-                )
+                _defer_pipeline_task(task, route, next_run)
                 print(f"  -> Pipeline preflight deferred without agent: {reason}")
                 return
             _retry_sqlite_busy(
@@ -1707,6 +1717,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             from .review_routing_worker import execute as execute_technical_fix
             return execute_technical_fix(task,route)
         agent_prompt = route["prompt"]
+        prepared_review = route.get("prepared_review")
+        integration_provider = route.get("integration_review_provider")
         if prompt_constraint and prompt_constraint not in agent_prompt:
             agent_prompt += "\n\n" + prompt_constraint
         raw_replicas = route.get("pipeline_replicas")
@@ -1778,9 +1790,19 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         elif route.get("mode") == "tool":
             print(f"  -> Pipeline tool route: {route['queue_id']}")
 
-    provider = task.provider or DEFAULT_CLI
+    provider = integration_provider or task.provider or DEFAULT_CLI
 
     provider_cfg = load_providers().get(provider, {})
+    if integration_provider:
+        from .config import provider_is_codex
+        if (workorder_check is not None or pipeline_replicas or prepared_review or task.session_id
+                or getattr(task, "machine", None) or task.detached or getattr(task, "worktree", False)
+                or task.skip_permissions or getattr(task, "rights", None)
+                or provider_cfg.get("executor") == "herdr" or not provider_cfg.get("prompt_stdin")
+                or not provider_is_codex(provider_cfg) or not provider_cfg.get("cmd")):
+            _mark_failed(task, "Интеграционное REVIEW требует отдельный локальный Codex со stdin", exit_code=-1)
+            return
+        print(f"  -> Интеграционное REVIEW через {provider}")
     if workorder_check is not None:
         provider_cfg = workorder_check.provider_snapshot(task, provider_cfg)
     if pipeline_replicas is not None:
@@ -1805,6 +1827,14 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
             "PP_PIPELINE_LEASE_KEY_FILE": pipeline_lease_key_file,
         }
     machine = getattr(task, "machine", None)
+    if prepared_review is not None:
+        from .config import provider_is_codex
+        if (machine or task.detached or getattr(task, "worktree", False)
+                or provider_cfg.get("executor") == "herdr" or workorder_check is not None
+                or not provider_is_codex(provider_cfg) or not provider_cfg.get("prompt_stdin")
+                or task.skip_permissions or getattr(task, "rights", None)):
+            _mark_failed(task, "Подготовленный REVIEW требует локальный Codex CLI со stdin", exit_code=-1)
+            return
 
     host = None
     if machine:
@@ -1892,7 +1922,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     try:
         snapshot_args = ({"provider_snapshot": provider_cfg} if workorder_check is not None else {})
         cmd = build_cmd(provider, agent_prompt, skip_permissions=task.skip_permissions,
-                        session_id=task.session_id, model=task.model, guard=not machine,
+                        session_id=None if prepared_review else task.session_id,
+                        model=task.model, guard=not machine,
                         effort=task.effort, rights=getattr(task, "rights", None), **snapshot_args)
     except RightsUnsupported as exc:
         # Fail closed: a run that asked for narrow rights must not start wide.
@@ -1934,6 +1965,13 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         resolved = shutil.which(cmd[0], path=env.get("PATH"))
         if resolved:
             cmd[0] = resolved
+
+    env.pop("PP_PREPARED_REVIEW", None)
+    if prepared_review is not None:
+        from .prepared_review import wrapper_command
+        env["PP_PREPARED_REVIEW"] = json.dumps(prepared_review, ensure_ascii=False)
+        cmd = wrapper_command(cmd)
+        prompt_stdin = None
 
     # Detached mode: start process and return immediately — for servers/bots that run forever
     if task.detached:
@@ -2256,7 +2294,8 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
         from .herdr_exec import _closing_workflow_verdict
         verdict = _closing_workflow_verdict(
             verdict_source, allow_targeted_stale=allow_targeted_stale)
-        if not verdict and VERDICT_REPAIR and not machine and workorder_check is None:
+        if (not verdict and VERDICT_REPAIR and not machine and workorder_check is None
+                and prepared_review is None):
             # Issue #82: one micro-request beats failing the whole pipeline
             # round (and paying for a full re-run) over a dropped last line.
             repaired = _repair_verdict(task, provider, provider_cfg,
@@ -2283,7 +2322,7 @@ def _execute_task_body(task, admission_complete=None, workorder_check=None):
     else:
         verdict = parse_verdict(verdict_source)
         if (not verdict and VERDICT_REQUIRED and VERDICT_REPAIR
-                and not machine and workorder_check is None):
+                and not machine and workorder_check is None and prepared_review is None):
             repaired = _repair_verdict(task, provider, provider_cfg,
                                        verdict_source or output, run_dir)
             if repaired:
@@ -2987,10 +3026,18 @@ def run_worker():
         busy_keys = [lk for lk, _task in in_flight.values() if lk]
         busy_keys.extend(
             item["lock"] for item in stuck_recoveries.values() if item["lock"])
-        task, lane_id = _claim_next_task(
-            busy_keys=busy_keys,
-            busy_lane_ids=task_lanes.values(),
-        )
+        try:
+            task, lane_id = _claim_next_task(
+                busy_keys=busy_keys,
+                busy_lane_ids=task_lanes.values(),
+            )
+        except db.TaskClaimBusy:
+            # The DB refused entry before any task was selected or changed.
+            # Retry through the ordinary loop so pause, slots and fences are
+            # checked again; never replay an unknown claim/commit outcome.
+            print("  !! task claim deferred: SQLite is busy; waiting for next poll", flush=True)
+            time.sleep(POLL_INTERVAL)
+            continue
         if task is None:
             time.sleep(POLL_INTERVAL)
             continue
