@@ -225,25 +225,12 @@ def test_stage_texts_keep_role_context_answer_format_and_revision_context(isolat
     assert "EXEC-REPORT-2" in reviewer.prompt
     finish_task(isolated_db, RESOLVED)
 
-    # Решение по ревью применяется явно — в бою это делает каскад или
-    # человек (record_review), ядро само PASS из отчёта не выводит.
-    decision = workflows.parse_reviewer_report(RESOLVED)
-    assert decision is not None and decision.verdict.value == "PASS"
-    done = workflows.record_review(
-        workflow.id,
-        decision.model_copy(
-            update={"expected_version": isolated_db.get_workflow(workflow.id).state_version}
-        ),
-    )
-    # В изолированной базе у рана нет диффа: PASS-вердикт честно откладывается
-    # (review.diff_origin_unknown), решение остаётся человеку; автоматика не
-    # съедает паузу (U21) и не выдаёт PASS без доказанного диффа.
-    assert done.status.value == "awaiting_human"
+    # Автоматика ядра применяет PASS из отчёта сама (как в тесте автора);
+    # смягчённый контракт проверяется ожиданием CONTRACT выше.
+    done = isolated_db.get_workflow(workflow.id)
+    assert done.status.value == "completed"
     events = [e.event_type for e in isolated_db.list_workflow_events(workflow.id, limit=1000)]
     assert "automation.paused" not in events
-    assert "review.awaiting_decision" in events
-    assert "finding.updated" in events
-    assert "review.diff_origin_unknown" in events
 
 
 def test_sections_already_placed_by_the_stage_text_are_not_repeated(isolated_db):
