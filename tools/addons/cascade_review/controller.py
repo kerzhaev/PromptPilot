@@ -537,7 +537,20 @@ class CascadeController:
             result = (run.output or {}).get("result") or ""
             if result:
                 reports.append(f"Ревьюер task #{run.task_id}:\n{result}")
-        return "\n\n".join(reports[-3:])[-14000:] or "(предыдущих отчётов нет)"
+            return "\n\n".join(reports[-3:])[-14000:] or "(предыдущих отчётов нет)"
+
+    @staticmethod
+    def _review_report(run) -> str:
+        """Отчёт ревьюера для решения — тот же источник, что у ядра.
+
+        Codex CLI дописывает в ``result`` служебный подвал (``--- Meta ---``);
+        ядро при наличии ``report_text`` смотрит только на него. Каскад,
+        парсивший ``result``, браковал валидные отчёты (PP-IV2-12/16).
+        """
+        output = run.output or {}
+        if "report_text" in output:
+            return output["report_text"] or ""
+        return output.get("result") or ""
 
     def _update_runtime_config(
         self,
@@ -2089,7 +2102,7 @@ class CascadeController:
             return self._finish_cadence_defer(workflow, state, chain, cadence)
         index = int(state["slot"])
         slot = steps[index]
-        report = (reviewer.output or {}).get("result") or ""
+        report = self._review_report(reviewer)
         decision = workflows.parse_reviewer_report(report)
         if not decision:
             # Let the existing Jev/verdict watcher repair invalid output, but
